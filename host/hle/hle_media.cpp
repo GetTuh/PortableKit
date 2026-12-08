@@ -421,7 +421,7 @@ void present_frame(Runtime &rt) {
                                  std::to_string(renderer.frames_presented()) + ".bmp";
         if (renderer.capture_frame(path)) {
             std::cout << "[render] frame " << renderer.frames_presented() << " (" << renderer.draws_submitted()
-                      << " draws) -> " << path << "\n";
+                      << " draws, game time " << kernel().now_us() / 1000u << " ms) -> " << path << "\n";
         } else {
             // A capture that fails silently reads as "the game drew nothing",
             // which is a different problem entirely and sends you looking in
@@ -826,14 +826,21 @@ void register_vblank_waits(HleRegistrar &hle) {
 
 // <prefix>_TRACE_GE_CALLS: each list call with the real time it took and
 // the real time since the previous one, to see how a game feeds the GE.
-void trace_ge_call(const char *name, std::uint32_t id, std::chrono::steady_clock::time_point start) {
+void trace_ge_call(const char *name, std::uint32_t id, std::chrono::steady_clock::time_point start,
+                   std::uint32_t list_start = 0u) {
     static const bool trace = portablekit::env("TRACE_GE_CALLS") != nullptr;
     if (!trace) return;
     static std::chrono::steady_clock::time_point previous = start;
     const auto now = std::chrono::steady_clock::now();
-    std::printf("[gecall] %s %u took %.2f ms, %.2f ms after the previous call ended\n", name, id,
+    std::printf("[gecall] %s %u took %.2f ms, %.2f ms after the previous call ended", name, id,
                 std::chrono::duration<double, std::milli>(now - start).count(),
                 std::chrono::duration<double, std::milli>(start - previous).count());
+    if (list_start != 0u) {
+        const auto found = media().ge_lists.find(id);
+        std::printf(", list 0x%08x", list_start);
+        if (found != media().ge_lists.end()) std::printf(" to 0x%08x", found->second.pc);
+    }
+    std::printf("\n");
     previous = now;
 }
 
@@ -862,8 +869,9 @@ void register_ge(HleRegistrar &hle) {
         media().ge_lists[id] = std::move(list);
         perf::count_display_list();
         const auto start = std::chrono::steady_clock::now();
+        const std::uint32_t list_start = arg(ctx, 0) & 0x0FFFFFFFu;
         run_ge_list(rt, id);
-        trace_ge_call("enqueue", id, start);
+        trace_ge_call("enqueue", id, start, list_start);
         kernel().finish(ctx, id);
     };
     hle.add("sceGe_user", "sceGeListEnQueue", enqueue);
@@ -881,14 +889,15 @@ void register_ge(HleRegistrar &hle) {
         kernel().finish(ctx, 0u);
     });
     hle.add("sceGe_user", "sceGeListSync", [](Runtime &, AllegrexContext &ctx) {
-        trace_ge_call("listsync", arg(ctx, 0), std::chrono::steady_clock::now());
+        trace_ge_call(arg(ctx, 1) == 0u ? "listsync wait" : "listsync peek", arg(ctx, 0),
+                      std::chrono::steady_clock::now());
         auto found = media().ge_lists.find(arg(ctx, 0));
         // 0 = completed, 2 = still stalled (drawing).
         const std::uint32_t state = found == media().ge_lists.end() || found->second.done ? 0u : 2u;
         kernel().finish(ctx, state);
     });
     hle.add("sceGe_user", "sceGeDrawSync", [](Runtime &, AllegrexContext &ctx) {
-        trace_ge_call("drawsync", 0u, std::chrono::steady_clock::now());
+        trace_ge_call(arg(ctx, 0) == 0u ? "drawsync wait" : "drawsync peek", 0u, std::chrono::steady_clock::now());
         std::erase_if(media().ge_lists, [](const auto &item) { return item.second.done; });
         kernel().finish(ctx, 0u);
     });

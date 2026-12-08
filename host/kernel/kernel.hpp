@@ -400,6 +400,7 @@ private:
     // Holds the virtual clock to real time, so the game runs at PSP speed
     // however fast frames are drawn and presented. False when pacing is off.
     bool pace_to_real_time();
+    static bool catch_up();
     [[nodiscard]] std::optional<std::uint64_t> next_event_us() const;
     void process_timers();
     bool begin_pending_interrupt(AllegrexContext &ctx);

@@ -565,8 +565,25 @@ bool Kernel::pace_to_real_time() {
     } else if (ahead_us < -kMaxLagUs) {
         pacing_real_base_ = now;
         pacing_virtual_base_ = now_us_;
+    } else if (ahead_us < 0 && !fast && catch_up()) {
+        // Behind real time: let emulated time catch up, as a PSP's clock runs
+        // on while its CPU is busy. A frame that takes longer than a vblank
+        // then misses it, as on a PSP, and a game that steps its world by the
+        // time a frame took keeps its speed at a lower frame rate instead of
+        // slowing down. The vblanks passed fire at once (process_timers).
+        now_us_ += static_cast<std::uint64_t>(-ahead_us);
     }
     return true;
+}
+
+bool Kernel::catch_up() {
+    // <prefix>_CATCH_UP=1. Off by default: a game that steps its world by a
+    // fixed amount a frame gains nothing from it, and frames vary more.
+    static const bool on = [] {
+        const char *text = portablekit::env("CATCH_UP");
+        return text != nullptr && *text == '1';
+    }();
+    return on;
 }
 
 std::optional<std::uint64_t> Kernel::next_event_us() const {
