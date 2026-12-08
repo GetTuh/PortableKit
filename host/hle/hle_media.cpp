@@ -29,6 +29,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <cstring>
 #include <array>
 #include <cstdio>
@@ -153,6 +158,124 @@ MediaState &media() {
     return state;
 }
 
+// <prefix>_PARALLEL_LISTS=1: display lists run on a thread of their own, as a
+// PSP's GE runs beside its CPU, while the game's thread goes on with its next
+// frame. A game that waits for each list right after enqueueing it
+// (sceGeListSync) is told at once that it is done. The worker finishes a list
+// before the next one starts and before anything else on the game's thread
+// touches the GE's state or the renderer (join_lists()); the flip's present
+// follows the list on the worker, in order. Only while the render thread
+// records (VulkanRenderer::render_thread_active()): that is what lets two
+// threads hand the renderer work in turn. A list is read while the game may
+// already write its next frame; a game that double-buffers its lists and
+// vertices is not affected, one that does not shows it as broken geometry.
+struct ListWorker {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::condition_variable idle;
+    std::deque<std::function<void()>> jobs;
+    bool started{};
+    bool busy{};
+    // Signal and finish callbacks the lists raised, for the game's thread to
+    // queue with the kernel.
+    std::vector<InterruptCall> interrupts;
+};
+
+ListWorker &list_worker() {
+    // Never destroyed: its thread may still run at exit.
+    static ListWorker *worker = new ListWorker();
+    return *worker;
+}
+
+thread_local bool tls_list_worker = false;
+
+bool parallel_lists_wanted() {
+    static const bool on = [] {
+        const char *text = portablekit::env("PARALLEL_LISTS");
+        const bool wanted = text != nullptr && *text == '1';
+        if (wanted)
+            std::cout << "[ge] display lists run beside the game (" << portablekit::env_name("PARALLEL_LISTS")
+                      << "=0 turns it off)" << std::endl;
+        return wanted;
+    }();
+    return on;
+}
+
+bool parallel_lists_active() {
+#if defined(PORTABLEKIT_HAS_RENDERER)
+    return parallel_lists_wanted() && media().renderer && media().renderer->available() &&
+           media().renderer->render_thread_active();
+#else
+    return false;
+#endif
+}
+
+void list_worker_main() {
+    tls_list_worker = true;
+    ListWorker &worker = list_worker();
+    std::unique_lock lock(worker.mutex);
+    for (;;) {
+        worker.wake.wait(lock, [&worker] { return !worker.jobs.empty(); });
+        worker.busy = true;
+        while (!worker.jobs.empty()) {
+            std::function<void()> job = std::move(worker.jobs.front());
+            worker.jobs.pop_front();
+            lock.unlock();
+            job();
+            lock.lock();
+        }
+        worker.busy = false;
+        worker.idle.notify_all();
+    }
+}
+
+void post_list_job(std::function<void()> job) {
+    ListWorker &worker = list_worker();
+    {
+        const std::lock_guard guard(worker.mutex);
+        if (!worker.started) {
+            worker.started = true;
+            std::thread(list_worker_main).detach();
+        }
+        worker.jobs.push_back(std::move(job));
+    }
+    worker.wake.notify_one();
+}
+
+bool lists_idle() {
+    ListWorker &worker = list_worker();
+    const std::lock_guard guard(worker.mutex);
+    return !worker.busy && worker.jobs.empty();
+}
+
+void wait_lists_idle() {
+    if (tls_list_worker) return;
+    ListWorker &worker = list_worker();
+    std::unique_lock lock(worker.mutex);
+    if (!worker.busy && worker.jobs.empty()) return;
+    const perf::Clock::time_point start = perf::Clock::now();
+    worker.idle.wait(lock, [&worker] { return !worker.busy && worker.jobs.empty(); });
+    perf::add_pacing_time(perf::Clock::now() - start);
+}
+
+// The callbacks lists on the worker raised, to the kernel. On the game's thread.
+void deliver_list_interrupts() {
+    if (tls_list_worker) return;
+    std::vector<InterruptCall> calls;
+    {
+        ListWorker &worker = list_worker();
+        const std::lock_guard guard(worker.mutex);
+        calls.swap(worker.interrupts);
+    }
+    for (InterruptCall &call : calls) kernel().queue_interrupt(std::move(call));
+}
+
+// Before the game's thread touches the GE's state or the renderer.
+void join_lists() {
+    wait_lists_idle();
+    deliver_list_interrupts();
+}
+
 // Runs a display list: the GE state machine produces draw calls for the
 // renderer and raises the guest's signal/finish callbacks in interrupt context.
 // A GE block transfer, row by row. A source in a framebuffer the renderer drew
@@ -203,6 +326,12 @@ void run_ge_list(Runtime &rt, std::uint32_t id) {
         InterruptCall call{};
         call.function = function;
         call.arguments = {signal & 0xFFFFu, finish ? callback->finish_argument : callback->signal_argument, pc, 0u};
+        if (tls_list_worker) {
+            ListWorker &worker = list_worker();
+            const std::lock_guard guard(worker.mutex);
+            worker.interrupts.push_back(std::move(call));
+            return;
+        }
         kernel().queue_interrupt(std::move(call));
     });
 #if defined(PORTABLEKIT_HAS_RENDERER)
@@ -231,7 +360,8 @@ void run_ge_list(Runtime &rt, std::uint32_t id) {
     media().ge.set_draw_sink(nullptr);
     media().ge.set_skip_draw(nullptr);
     media().ge.set_transfer_sink(nullptr);
-    perf::add_render_time(perf::Clock::now() - start);
+    if (tls_list_worker) perf::add_render_thread_time(perf::Clock::now() - start);
+    else perf::add_render_time(perf::Clock::now() - start);
 }
 
 #if defined(PORTABLEKIT_HAS_RENDERER)
@@ -370,24 +500,46 @@ void present_frame(Runtime &rt) {
     // from memory.
     constexpr std::uint32_t kPixelFormat8888 = 3u;
     const DisplayState &display = media().display;
-    if ((address & 0x1F000000u) != kEdramBase && display.pixel_format == kPixelFormat8888) {
+    const bool cpu_picture = (address & 0x1F000000u) != kEdramBase && display.pixel_format == kPixelFormat8888;
+    // With the lists beside the game, the present follows the frame's list on
+    // the list worker, unless this flip needs the renderer here: a picture
+    // the CPU drew, or the interface to draw over the game.
+    const bool parallel = parallel_lists_active() && !cpu_picture && !ui::over_game_uses_renderer();
+    if (!parallel) join_lists();
+    if (cpu_picture) {
         const std::size_t bytes = static_cast<std::size_t>(display.buffer_width) * display.height * 4u;
         renderer.upload_frame(address, rt.memory().raw_pointer(address, bytes), display.width, display.height,
                               display.buffer_width);
     }
+    // With nothing to draw it only moves the input script on.
     ui::draw_over_game();
-    renderer.write_back_frame(rt.memory());
-    // A load running fast flips far more often than the display refreshes.
-    renderer.set_fast_forward(fast_loading::active());
-    // The real time the frame stands for, which frame interpolation spaces
-    // its presents by: that of the vblank the game's frame started from.
     bool presented = false;
-    if (media().skip.skipping) renderer.skip_flip();
-    else presented = renderer.present(address, kernel().real_time_of(frame_start_us(kernel().last_vblank_us())));
-    decide_frame_skip(renderer, present_start);
-    // The frame's camera has been measured by now, so the hunt for the guest
-    // variables behind it can compare RAM against it.
-    probe::camera_frame(rt, media().ge.view_matrix_source());
+    if (parallel) {
+        const bool fast = fast_loading::active();
+        const bool skipping = media().skip.skipping;
+        const auto moment = kernel().real_time_of(frame_start_us(kernel().last_vblank_us()));
+        post_list_job([&rt, &renderer, address, fast, skipping, moment, present_start] {
+            renderer.write_back_frame(rt.memory());
+            renderer.set_fast_forward(fast);
+            if (skipping) renderer.skip_flip();
+            else (void)renderer.present(address, moment);
+            decide_frame_skip(renderer, present_start);
+            probe::camera_frame(rt, media().ge.view_matrix_source());
+        });
+        presented = !skipping;
+    } else {
+        renderer.write_back_frame(rt.memory());
+        // A load running fast flips far more often than the display refreshes.
+        renderer.set_fast_forward(fast_loading::active());
+        // The real time the frame stands for, which frame interpolation spaces
+        // its presents by: that of the vblank the game's frame started from.
+        if (media().skip.skipping) renderer.skip_flip();
+        else presented = renderer.present(address, kernel().real_time_of(frame_start_us(kernel().last_vblank_us())));
+        decide_frame_skip(renderer, present_start);
+        // The frame's camera has been measured by now, so the hunt for the guest
+        // variables behind it can compare RAM against it.
+        probe::camera_frame(rt, media().ge.view_matrix_source());
+    }
     // The game's flip is the camera's frame: the camera update runs once
     // between two flips, however many presents interpolation adds. The stick is
     // already shaped and inverted by the input layer; its rate becomes degrees
@@ -415,8 +567,14 @@ void present_frame(Runtime &rt) {
         const char *text = portablekit::env("SCREENSHOT_EVERY");
         return text != nullptr ? std::strtoull(text, nullptr, 10) : 60ull;
     }();
-    if (screenshot_dir != nullptr && screenshot_every != 0u &&
-        renderer.frames_presented() % screenshot_every == 0u) {
+    // With the lists beside the game, every screenshot_every-th flip, once
+    // the worker has presented it.
+    static std::uint64_t flips = 0u;
+    ++flips;
+    const bool capture_due = parallel ? flips % std::max<std::uint64_t>(screenshot_every, 1u) == 0u
+                                      : screenshot_every != 0u && renderer.frames_presented() % screenshot_every == 0u;
+    if (screenshot_dir != nullptr && screenshot_every != 0u && capture_due) {
+        join_lists();
         const std::string path = std::string(screenshot_dir) + "/frame_" +
                                  std::to_string(renderer.frames_presented()) + ".bmp";
         if (renderer.capture_frame(path)) {
@@ -437,6 +595,7 @@ void present_frame(Runtime &rt) {
     } else if (ui::take_quit_request()) {
         rt.stop("quit from the menu");
     } else if (!ui::menu_over_game() && ui::menu_requested()) {
+        join_lists();
         if (ui::menu_pauses()) {
             // The menu pauses the game: guest code and emulated time stand
             // still while it runs in here, and the device stops playing.
@@ -849,6 +1008,7 @@ void register_ge(HleRegistrar &hle) {
     hle.add("sceGe_user", "sceGeEdramGetSize", [](Runtime &, AllegrexContext &ctx) { kernel().finish(ctx, kEdramSize); });
     hle.add("sceGe_user", "sceGeEdramSetAddrTranslation", [](Runtime &, AllegrexContext &ctx) { kernel().finish(ctx, 0u); });
     hle.add("sceGe_user", "sceGeSetCallback", [](Runtime &rt, AllegrexContext &ctx) {
+        join_lists();
         const std::uint32_t data = arg(ctx, 0);
         auto &memory = rt.memory();
         const std::int32_t id = media().next_ge_callback++;
@@ -857,10 +1017,17 @@ void register_ge(HleRegistrar &hle) {
         kernel().finish(ctx, static_cast<std::uint32_t>(id));
     });
     hle.add("sceGe_user", "sceGeUnsetCallback", [](Runtime &, AllegrexContext &ctx) {
+        join_lists();
         media().ge_callbacks.erase(static_cast<std::int32_t>(arg(ctx, 0)));
         kernel().finish(ctx, 0u);
     });
     const auto enqueue = [](Runtime &rt, AllegrexContext &ctx) {
+        // One list at a time on the worker: the previous one is done first.
+        join_lists();
+        const bool parallel = parallel_lists_active();
+        // Lists finished on the worker are forgotten here rather than at
+        // sceGeDrawSync, which no longer waits for them.
+        if (parallel) std::erase_if(media().ge_lists, [](const auto &item) { return item.second.done; });
         const std::uint32_t id = media().next_ge_list++;
         GeList list{};
         list.pc = arg(ctx, 0) & 0x0FFFFFFFu;
@@ -870,13 +1037,15 @@ void register_ge(HleRegistrar &hle) {
         perf::count_display_list();
         const auto start = std::chrono::steady_clock::now();
         const std::uint32_t list_start = arg(ctx, 0) & 0x0FFFFFFFu;
-        run_ge_list(rt, id);
+        if (parallel) post_list_job([&rt, id] { run_ge_list(rt, id); });
+        else run_ge_list(rt, id);
         trace_ge_call("enqueue", id, start, list_start);
         kernel().finish(ctx, id);
     };
     hle.add("sceGe_user", "sceGeListEnQueue", enqueue);
     hle.add("sceGe_user", "sceGeListEnQueueHead", enqueue);
     hle.add("sceGe_user", "sceGeListUpdateStallAddr", [](Runtime &rt, AllegrexContext &ctx) {
+        join_lists();
         auto found = media().ge_lists.find(arg(ctx, 0));
         if (found == media().ge_lists.end()) {
             kernel().finish(ctx, error::kIllegalArgument);
@@ -891,6 +1060,14 @@ void register_ge(HleRegistrar &hle) {
     hle.add("sceGe_user", "sceGeListSync", [](Runtime &, AllegrexContext &ctx) {
         trace_ge_call(arg(ctx, 1) == 0u ? "listsync wait" : "listsync peek", arg(ctx, 0),
                       std::chrono::steady_clock::now());
+        // With the lists beside the game, every list counts as completed: the
+        // worker finishes it before anything could tell.
+        if (parallel_lists_active()) {
+            deliver_list_interrupts();
+            kernel().finish(ctx, 0u);
+            return;
+        }
+        join_lists();
         auto found = media().ge_lists.find(arg(ctx, 0));
         // 0 = completed, 2 = still stalled (drawing).
         const std::uint32_t state = found == media().ge_lists.end() || found->second.done ? 0u : 2u;
@@ -898,6 +1075,12 @@ void register_ge(HleRegistrar &hle) {
     });
     hle.add("sceGe_user", "sceGeDrawSync", [](Runtime &, AllegrexContext &ctx) {
         trace_ge_call(arg(ctx, 0) == 0u ? "drawsync wait" : "drawsync peek", 0u, std::chrono::steady_clock::now());
+        if (parallel_lists_active()) {
+            deliver_list_interrupts();
+            kernel().finish(ctx, 0u);
+            return;
+        }
+        join_lists();
         std::erase_if(media().ge_lists, [](const auto &item) { return item.second.done; });
         kernel().finish(ctx, 0u);
     });
@@ -1274,6 +1457,7 @@ void show_cpu_picture_in_vram(Runtime &rt, std::uint32_t address, std::uint32_t 
         return;
     }
     const std::size_t bytes = static_cast<std::size_t>(stride) * height * 4u;
+    join_lists();
     media().renderer->upload_frame(address | kEdramBase, rt.memory().raw_pointer(address, bytes), width, height, stride);
 #else
     (void)rt, (void)address, (void)width, (void)height, (void)stride, (void)pixel_mode;
@@ -1301,6 +1485,7 @@ void show_large_picture_in_vram(std::uint32_t address, const std::uint8_t *rgba,
                                 std::uint32_t height) {
 #if defined(PORTABLEKIT_HAS_RENDERER)
     if ((address & 0x1F000000u) != kEdramBase || !media().renderer || !media().renderer->available()) return;
+    join_lists();
     media().renderer->upload_frame(address | kEdramBase, rgba, width, height, width);
 #else
     (void)address, (void)rgba, (void)width, (void)height;
@@ -1327,6 +1512,7 @@ void register_media(HleRegistrar &hle) {
 
 #if defined(PORTABLEKIT_HAS_RENDERER)
 gpu::VulkanRenderer *active_renderer() {
+    join_lists();
     return media().renderer && media().renderer->available() ? media().renderer.get() : nullptr;
 }
 
@@ -1353,10 +1539,17 @@ gpu::VulkanRenderer *ensure_renderer() {
     ui::attach(*media().renderer);
     // Frame interpolation presents between flips: while the kernel waits for
     // real time, and while the game's code runs.
+    // Not while the list worker has work: interpolation is off then anyway
+    // (the render thread records), and waiting for it here would stop the
+    // game's thread at every wait.
     kernel().set_idle_hook([](std::chrono::steady_clock::time_point wake) {
+        if (!lists_idle()) return;
         if (gpu::VulkanRenderer *active = active_renderer()) active->present_until(wake);
     });
     kernel().set_poll_hook([] {
+        // A thread that blocks may be waiting for a list's callback.
+        deliver_list_interrupts();
+        if (!lists_idle()) return;
         if (gpu::VulkanRenderer *active = active_renderer()) active->present_due();
     });
     return media().renderer.get();

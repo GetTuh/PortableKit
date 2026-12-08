@@ -55,5 +55,7 @@ namespace portablekit::ui::script {
 void attach();
 // Runs the steps due at this frame. Called before each pump.
 void tick();
+// Whether the next tick() captures the window (a `shot` step is due).
+[[nodiscard]] bool shot_due();
 
 } // namespace portablekit::ui::script

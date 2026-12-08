@@ -1787,6 +1787,15 @@ void draw_over_game() {
     layer.end_frame();
 }
 
+bool over_game_uses_renderer() {
+    Layer &layer = Layer::get();
+    if (!layer.attached()) return false;
+    if (script::shot_due() || menu_over_game_state() || text_input_open() || save_chooser_open()) return true;
+    const double hint_left = settings::current().menu_hint_seen ? -1.0 : hint_seconds_left();
+    const bool status = g_status_overlay_visible != nullptr && g_status_overlay_visible();
+    return hint_left > 0.0 || network_overlay() || layer.renderer().touch_controls_visible() || status;
+}
+
 bool menu_pauses() {
     const settings::Settings &s = settings::current();
     return adhoc_session_active() ? s.menu_pause_multiplayer : s.menu_pause;

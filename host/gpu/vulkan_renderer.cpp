@@ -9699,6 +9699,8 @@ bool VulkanRenderer::present_frame(std::uint32_t display_address,
     return true;
 }
 
+bool VulkanRenderer::render_thread_active() const noexcept { return impl_ && impl_->threaded; }
+
 void VulkanRenderer::present_due() {
     // With the render thread at work interpolation is off.
     if (!impl_ || !impl_->ready || impl_->threaded || !impl_->cycle_active) return;

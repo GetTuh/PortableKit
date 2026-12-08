@@ -128,6 +128,9 @@ public:
     [[nodiscard]] bool gpu_decode() const;
     [[nodiscard]] bool check_gpu_decode() const;
     void submit(const DrawCall &call, const GuestMemory &memory);
+    // Whether draws, presents and the rest are recorded on the render thread
+    // now (<prefix>_RENDER_THREAD, and frame interpolation off).
+    [[nodiscard]] bool render_thread_active() const noexcept;
     // The same, free to take the call's vertex and index buffers (leaving
     // others in their place) rather than copy them for the render thread.
     void submit(DrawCall &call, const GuestMemory &memory);

@@ -23,6 +23,10 @@ bool attach(gpu::VulkanRenderer &renderer);
 // the running game (the hint that says how to open the menu, the network
 // overlay, and the menu when it is open over the running game).
 void draw_over_game();
+// Whether draw_over_game() would use the renderer this frame: something to
+// draw over the game, or a capture due in the input script. When it would
+// not, it only moves the input script on.
+[[nodiscard]] bool over_game_uses_renderer();
 
 // A line of its own over the running game, for a program around the port (the
 // desktop app shows its compile progress with it). `visible` is asked before

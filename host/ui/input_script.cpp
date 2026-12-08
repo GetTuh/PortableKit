@@ -329,6 +329,15 @@ void attach_pad(State &s) {
 
 } // namespace
 
+bool shot_due() {
+    State &s = state();
+    for (const Step &step : s.steps) {
+        if (step.frame > s.frame + 1u) break;
+        if (step.action == "shot") return true;
+    }
+    return false;
+}
+
 void tick() {
     State &s = state();
     if (s.steps.empty() && s.releases.empty() && s.live_path.empty() && !s.sensors) return;
