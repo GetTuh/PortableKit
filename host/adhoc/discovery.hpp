@@ -87,6 +87,8 @@ struct DiscoveryStatus {
 class Discovery {
 public:
     static Discovery &get();
+    // The instance if get() has made it, else null; makes nothing.
+    static Discovery *existing() noexcept;
     ~Discovery();
     Discovery(const Discovery &) = delete;
     Discovery &operator=(const Discovery &) = delete;

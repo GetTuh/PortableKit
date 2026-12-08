@@ -110,13 +110,15 @@ void adhoc_shutdown() noexcept {
     try {
         HostState &state = host();
         std::lock_guard lock(state.mutex);
-        adhoc::Discovery::get().shutdown();
+        if (adhoc::Discovery *discovery = adhoc::Discovery::existing()) discovery->shutdown();
         state.server.stop();
         state.port = 0u;
     } catch (...) {
     }
-    adhoc::Discovery::get().shutdown();
-    adhoc::Client::get().shutdown();
+    // Only what was started: making them here would start their threads at
+    // exit, which can fail there (and did, with little memory left).
+    if (adhoc::Discovery *discovery = adhoc::Discovery::existing()) discovery->shutdown();
+    if (adhoc::Client *client = adhoc::Client::existing()) client->shutdown();
 }
 
 void adhoc_join(const std::string &address) {

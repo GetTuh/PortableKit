@@ -1106,10 +1106,20 @@ struct Client::Impl {
 
 // Never destroyed: its thread is stopped by shutdown() before the process
 // exits, not by static destruction in an order nobody controls.
+namespace {
+std::atomic<Client *> g_client{nullptr};
+} // namespace
+
 Client &Client::get() {
-    static Client *client = new Client;
+    static Client *client = [] {
+        auto *made = new Client;
+        g_client.store(made);
+        return made;
+    }();
     return *client;
 }
+
+Client *Client::existing() noexcept { return g_client.load(); }
 
 void Client::shutdown() noexcept {
     try {

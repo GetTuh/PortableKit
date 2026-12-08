@@ -137,6 +137,8 @@ struct Diagnostics {
 class Client {
 public:
     static Client &get();
+    // The instance if get() has made it, else null; makes nothing.
+    static Client *existing() noexcept;
     ~Client();
     Client(const Client &) = delete;
     Client &operator=(const Client &) = delete;

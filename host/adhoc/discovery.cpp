@@ -494,10 +494,20 @@ struct Discovery::Impl {
 };
 
 // Never destroyed; see shutdown().
+namespace {
+std::atomic<Discovery *> g_discovery{nullptr};
+} // namespace
+
 Discovery &Discovery::get() {
-    static Discovery *discovery = new Discovery;
+    static Discovery *discovery = [] {
+        auto *made = new Discovery;
+        g_discovery.store(made);
+        return made;
+    }();
     return *discovery;
 }
+
+Discovery *Discovery::existing() noexcept { return g_discovery.load(); }
 
 void Discovery::shutdown() noexcept {
     try {
