@@ -465,7 +465,7 @@ void Launcher::sidebar(float width, float height) {
     // How to open the menu in the game, at the foot.
     ImGui::PushFont(nullptr, font * 0.78f);
     const float wrap = width - pad * 2.0f;
-    const char *menu_hint = tr("In the game: Esc, or L3+R3 on a gamepad, opens the port's menu.");
+    const char *menu_hint = tr("In the game: Esc, or Guide/Home or L3+R3 on a gamepad, opens the port's menu.");
     const ImVec2 hint = ImGui::CalcTextSize(menu_hint, nullptr, false, wrap);
     draw->AddText(nullptr, 0.0f, {pad, std::round(height - pad - hint.y)}, rgb(theme_.text_dim), menu_hint, nullptr,
                   wrap);

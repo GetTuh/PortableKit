@@ -262,6 +262,13 @@ bool Layer::handle_event(const SDL_Event &event) {
                                                                                      : SDL_GAMEPAD_BUTTON_LEFT_STICK;
             if (pad != nullptr && SDL_GetGamepadButton(pad, other)) menu_toggle_ = true;
         }
+        // The Guide (Home, or MENU on handhelds without stick clicks, such as
+        // the TrimUI Smart Pro) opens it too; the game never sees that button.
+        // <prefix>_NO_GUIDE_MENU=1 turns it off.
+        if (button == SDL_GAMEPAD_BUTTON_GUIDE) {
+            static const bool guide_menu = portablekit::env("NO_GUIDE_MENU") == nullptr;
+            if (guide_menu) menu_toggle_ = true;
+        }
         break;
     }
     case SDL_EVENT_GAMEPAD_AXIS_MOTION:

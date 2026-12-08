@@ -416,7 +416,7 @@ void SetupScreens::finished(const fs::path &data_dir) {
                       "Touch the screen to show the touch controls.",
                       colors::kTextDim);
 #else
-            paragraph(std::string("In the game, Esc or L3+R3 (both sticks pressed) opens ") + portablekit::game().project_name + "'s menu, with the settings and the "
+            paragraph(std::string("In the game, Esc, the Guide/Home button or L3+R3 (both sticks pressed) opens ") + portablekit::game().project_name + "'s menu, with the settings and the "
                       "way back to this setup.",
                       colors::kTextDim);
 #endif

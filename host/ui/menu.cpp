@@ -1818,7 +1818,7 @@ bool take_quit_request() { return std::exchange(quit_requested(), false); }
 bool menu_requested() {
     Layer &layer = Layer::get();
     if (!layer.attached() || text_input_open() || save_chooser_open()) return false;
-    // The on-screen menu button, then Esc or L3+R3.
+    // The on-screen menu button, then Esc, Guide or L3+R3.
     const bool touched = layer.renderer().take_touch_menu();
     return layer.take_menu_toggle() || touched;
 }
