@@ -419,6 +419,87 @@ bool check(VkResult result, const char *what, std::string &error) {
     return false;
 }
 
+// Linux with no window system (handhelds that run PortMaster, such as the
+// TrimUI Smart Pro): SDL has no video driver that can make a Vulkan surface
+// there, but the driver can show images on the panel itself through
+// VK_KHR_display. <prefix>_VULKAN_DISPLAY=1 asks for that; SDL then runs its
+// offscreen video driver for events and the window's size, and draws nothing.
+bool create_display_surface(VkInstance instance, SDL_Window *window, VkSurfaceKHR &surface,
+                                   std::string &error) {
+    const auto load = [instance](const char *name) { return vkGetInstanceProcAddr(instance, name); };
+    const auto get_displays =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceDisplayPropertiesKHR>(load("vkGetPhysicalDeviceDisplayPropertiesKHR"));
+    const auto get_modes = reinterpret_cast<PFN_vkGetDisplayModePropertiesKHR>(load("vkGetDisplayModePropertiesKHR"));
+    const auto get_planes = reinterpret_cast<PFN_vkGetPhysicalDeviceDisplayPlanePropertiesKHR>(
+        load("vkGetPhysicalDeviceDisplayPlanePropertiesKHR"));
+    const auto get_plane_displays =
+        reinterpret_cast<PFN_vkGetDisplayPlaneSupportedDisplaysKHR>(load("vkGetDisplayPlaneSupportedDisplaysKHR"));
+    const auto create_surface =
+        reinterpret_cast<PFN_vkCreateDisplayPlaneSurfaceKHR>(load("vkCreateDisplayPlaneSurfaceKHR"));
+    if (get_displays == nullptr || get_modes == nullptr || get_planes == nullptr || get_plane_displays == nullptr ||
+        create_surface == nullptr) {
+        error = "the Vulkan driver has no VK_KHR_display functions";
+        return false;
+    }
+
+    std::uint32_t count = 0u;
+    vkEnumeratePhysicalDevices(instance, &count, nullptr);
+    std::vector<VkPhysicalDevice> devices(count);
+    vkEnumeratePhysicalDevices(instance, &count, devices.data());
+    for (VkPhysicalDevice device : devices) {
+        count = 0u;
+        get_displays(device, &count, nullptr);
+        std::vector<VkDisplayPropertiesKHR> displays(count);
+        get_displays(device, &count, displays.data());
+        if (displays.empty()) continue;
+        const VkDisplayKHR display = displays.front().display;
+
+        count = 0u;
+        get_modes(device, display, &count, nullptr);
+        std::vector<VkDisplayModePropertiesKHR> modes(count);
+        get_modes(device, display, &count, modes.data());
+        if (modes.empty()) continue;
+        // The panel's largest mode: its native resolution.
+        const VkDisplayModePropertiesKHR mode = *std::max_element(
+            modes.begin(), modes.end(), [](const VkDisplayModePropertiesKHR &a, const VkDisplayModePropertiesKHR &b) {
+                return std::uint64_t{a.parameters.visibleRegion.width} * a.parameters.visibleRegion.height <
+                       std::uint64_t{b.parameters.visibleRegion.width} * b.parameters.visibleRegion.height;
+            });
+
+        count = 0u;
+        get_planes(device, &count, nullptr);
+        std::vector<VkDisplayPlanePropertiesKHR> planes(count);
+        get_planes(device, &count, planes.data());
+        for (std::uint32_t plane = 0u; plane < planes.size(); ++plane) {
+            std::uint32_t shown = 0u;
+            get_plane_displays(device, plane, &shown, nullptr);
+            std::vector<VkDisplayKHR> plane_displays(shown);
+            get_plane_displays(device, plane, &shown, plane_displays.data());
+            if (std::find(plane_displays.begin(), plane_displays.end(), display) == plane_displays.end()) continue;
+
+            const VkExtent2D extent = mode.parameters.visibleRegion;
+            VkDisplaySurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR};
+            info.displayMode = mode.displayMode;
+            info.planeIndex = plane;
+            info.planeStackIndex = planes[plane].currentStackIndex;
+            info.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+            info.globalAlpha = 1.0f;
+            info.alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
+            info.imageExtent = extent;
+            if (!check(create_surface(instance, &info, nullptr, &surface), "vkCreateDisplayPlaneSurfaceKHR", error))
+                return false;
+            // The menus and the picture are laid out in the window's size.
+            SDL_SetWindowSize(window, static_cast<int>(extent.width), static_cast<int>(extent.height));
+            std::cout << "[render] drawing on display "
+                      << (displays.front().displayName != nullptr ? displays.front().displayName : "0") << ", "
+                      << extent.width << "x" << extent.height << ", plane " << plane << " (VK_KHR_display)\n";
+            return true;
+        }
+    }
+    error = "VK_KHR_display: the driver offers no display with a plane to show it";
+    return false;
+}
+
 const char *present_mode_name(VkPresentModeKHR mode) {
     switch (mode) {
     case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMMEDIATE";
@@ -2342,7 +2423,11 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
     // A missing gamepad subsystem is not fatal; the keyboard still drives the pad.
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) std::cout << "[pad] no gamepad support: " << SDL_GetError() << "\n";
     else impl.scan_gamepads();
-    SDL_WindowFlags window_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
+    const char *display_env = portablekit::env("VULKAN_DISPLAY");
+    const bool direct_display = display_env != nullptr && *display_env == '1';
+    // On the display itself, SDL's window only stands for its size: it needs
+    // no Vulkan of its own, which SDL's offscreen driver may not have.
+    SDL_WindowFlags window_flags = (direct_display ? 0 : SDL_WINDOW_VULKAN) | SDL_WINDOW_RESIZABLE;
     if (player.fullscreen) window_flags |= SDL_WINDOW_FULLSCREEN;
 #if defined(__ANDROID__)
     // A phone runs the game full screen with the system bars hidden: shown,
@@ -2358,9 +2443,14 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
         return false;
     }
 
-    std::uint32_t extension_count = 0u;
-    const char *const *sdl_extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
-    std::vector<const char *> extensions(sdl_extensions, sdl_extensions + extension_count);
+    std::vector<const char *> extensions;
+    if (direct_display) {
+        extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME};
+    } else {
+        std::uint32_t extension_count = 0u;
+        const char *const *sdl_extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
+        extensions.assign(sdl_extensions, sdl_extensions + extension_count);
+    }
     // Only a loader that offers portability enumeration may be asked for it:
     // an instance extension the loader does not list fails vkCreateInstance.
     std::uint32_t available_count = 0u;
@@ -2389,7 +2479,9 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
     SDL_AddEventWatch(&Impl::watch_lifecycle, &impl);
     impl.native_window = impl.current_native_window();
 #endif
-    if (!SDL_Vulkan_CreateSurface(impl.window, impl.instance, nullptr, &impl.surface)) {
+    if (direct_display) {
+        if (!create_display_surface(impl.instance, impl.window, impl.surface, error)) return false;
+    } else if (!SDL_Vulkan_CreateSurface(impl.window, impl.instance, nullptr, &impl.surface)) {
         error = std::string("SDL_Vulkan_CreateSurface failed: ") + SDL_GetError();
         return false;
     }
