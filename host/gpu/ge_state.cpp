@@ -260,6 +260,23 @@ template <std::uint32_t Type, bool Signed>
 
 constexpr std::uint32_t kFieldSize[4] = {0u, 1u, 2u, 4u};
 
+// Skinning: the bones' 3x4 matrices (three basis rows and a translation row,
+// used as a row vector: p' = p * M) summed by the vertex's weights, then the
+// vertex transformed once by the sum. The same as transforming it by every
+// bone and summing those by the weights, sum(w * (p * M)) = p * sum(w * M), in
+// about half the arithmetic; only the rounding differs.
+[[gnu::always_inline]] inline void add_bone(std::array<float, 12> &blended, float weight, const float *m) {
+    for (std::uint32_t k = 0; k < 12u; ++k) blended[k] += weight * m[k];
+}
+[[gnu::always_inline]] inline void apply_bones(const std::array<float, 12> &b, Vertex &vertex) {
+    const float p0 = vertex.position[0], p1 = vertex.position[1], p2 = vertex.position[2];
+    const float n0 = vertex.normal[0], n1 = vertex.normal[1], n2 = vertex.normal[2];
+    for (std::uint32_t axis = 0; axis < 3u; ++axis) {
+        vertex.position[axis] = p0 * b[axis] + p1 * b[3u + axis] + p2 * b[6u + axis] + b[9u + axis];
+        vertex.normal[axis] = n0 * b[axis] + n1 * b[3u + axis] + n2 * b[6u + axis];
+    }
+}
+
 // decode_vertices() for a contiguous run of one morph target, with the
 // weight, normal and position formats fixed at compile time. Every value is
 // computed by the same expressions in the same order as the general loop, so
@@ -324,23 +341,13 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
         if constexpr (WeightType != 0u) {
             if (skinned) {
                 const std::uint8_t *at = base + layout.weight_offset;
-                std::array<float, 3> position{};
-                std::array<float, 3> normal{};
+                std::array<float, 12> blended{};
                 for (std::uint32_t bone = 0; bone < bones; ++bone) {
                     const float weight = read_field<WeightType, false>(at + bone * weight_size) * weight_scale;
                     if (weight == 0.0f) continue;
-                    const float *m = bone_matrices + bone * 12u;
-                    for (std::uint32_t axis = 0; axis < 3u; ++axis) {
-                        position[axis] += weight * (vertex.position[0] * m[axis] + vertex.position[1] * m[3u + axis] +
-                                                    vertex.position[2] * m[6u + axis] + m[9u + axis]);
-                        normal[axis] += weight * (vertex.normal[0] * m[axis] + vertex.normal[1] * m[3u + axis] +
-                                                  vertex.normal[2] * m[6u + axis]);
-                    }
+                    add_bone(blended, weight, bone_matrices + bone * 12u);
                 }
-                vertex.position[0] = position[0];
-                vertex.position[1] = position[1];
-                vertex.position[2] = position[2];
-                vertex.normal = normal;
+                apply_bones(blended, vertex);
             }
         }
         out[i] = vertex;
@@ -561,26 +568,14 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, 
             const std::uint32_t component = kComponentSize[weight_type];
             const float weight_scale = weight_type == 1u ? 1.0f / 128.0f
                                                          : (weight_type == 2u ? 1.0f / 32768.0f : 1.0f);
-            std::array<float, 3> position{};
-            std::array<float, 3> normal{};
+            std::array<float, 12> blended{};
             for (std::uint32_t bone = 0; bone < weight_count && bone < 8u; ++bone) {
                 const float weight =
                     read_unsigned(base + weight_offset + bone * component, weight_type) * weight_scale;
                 if (weight == 0.0f) continue;
-                // PSP 3x4 matrices are three basis rows plus a translation row,
-                // used as a row vector: p' = p * M.
-                const float *m = bone_matrices + bone * 12u;
-                for (std::uint32_t axis = 0; axis < 3u; ++axis) {
-                    position[axis] += weight * (vertex.position[0] * m[axis] + vertex.position[1] * m[3u + axis] +
-                                                vertex.position[2] * m[6u + axis] + m[9u + axis]);
-                    normal[axis] += weight * (vertex.normal[0] * m[axis] + vertex.normal[1] * m[3u + axis] +
-                                              vertex.normal[2] * m[6u + axis]);
-                }
+                add_bone(blended, weight, bone_matrices + bone * 12u);
             }
-            vertex.position[0] = position[0];
-            vertex.position[1] = position[1];
-            vertex.position[2] = position[2];
-            vertex.normal = normal;
+            apply_bones(blended, vertex);
         }
         out.push_back(vertex);
     }
