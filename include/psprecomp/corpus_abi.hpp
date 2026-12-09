@@ -85,17 +85,17 @@ public:
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint8_t aot_load8(std::uint32_t address) const {
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit8_) return ram_data_[offset];
-        return slow_->load8(owner_, address);
+        return slow_load8(slow_, owner_, address);
     }
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint16_t aot_load16(std::uint32_t address) const {
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit16_) return read_le16(ram_data_ + offset);
-        return slow_->load16(owner_, address);
+        return slow_load16(slow_, owner_, address);
     }
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint32_t aot_load32(std::uint32_t address) const {
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit32_) return read_le32(ram_data_ + offset);
-        return slow_->load32(owner_, address);
+        return slow_load32(slow_, owner_, address);
     }
     PSPRECOMP_CORPUS_FORCEINLINE void aot_store8(std::uint32_t address, std::uint8_t value) const {
         const std::uint32_t offset = ram_offset_of_fast(address);
@@ -107,7 +107,7 @@ public:
             ram_data_[offset] = value;
             return;
         }
-        slow_->store8(owner_, address, value);
+        slow_store8(slow_, owner_, address, value);
     }
     PSPRECOMP_CORPUS_FORCEINLINE void aot_store16(std::uint32_t address, std::uint16_t value) const {
         const std::uint32_t offset = ram_offset_of_fast(address);
@@ -119,7 +119,7 @@ public:
             write_le16(ram_data_ + offset, value);
             return;
         }
-        slow_->store16(owner_, address, value);
+        slow_store16(slow_, owner_, address, value);
     }
     PSPRECOMP_CORPUS_FORCEINLINE void aot_store32(std::uint32_t address, std::uint32_t value) const {
         const std::uint32_t offset = ram_offset_of_fast(address);
@@ -131,7 +131,7 @@ public:
             write_le32(ram_data_ + offset, value);
             return;
         }
-        slow_->store32(owner_, address, value);
+        slow_store32(slow_, owner_, address, value);
     }
 
     // Guest memory is little-endian, so on a little-endian host these are the
@@ -164,6 +164,39 @@ public:
     }
 
 private:
+    // The slow paths. With PSPRECOMP_AOT_COLD_SLOW_PATHS they are out-of-line
+    // helpers that keep every register but their result (preserve_most), so
+    // the inline fast path around each guest access is no longer a call site
+    // that forces the caller's values out of registers, and the compiler lays
+    // them out of the hot code (cold). Otherwise the call is made in place.
+#if defined(PSPRECOMP_AOT_COLD_SLOW_PATHS) && defined(__clang__)
+#define PSPRECOMP_AOT_SLOW_PATH [[gnu::noinline, gnu::cold, clang::preserve_most]] static
+#else
+#define PSPRECOMP_AOT_SLOW_PATH PSPRECOMP_CORPUS_FORCEINLINE static
+#endif
+    PSPRECOMP_AOT_SLOW_PATH std::uint8_t slow_load8(const AotSlowPaths *slow, void *owner, std::uint32_t address) {
+        return slow->load8(owner, address);
+    }
+    PSPRECOMP_AOT_SLOW_PATH std::uint16_t slow_load16(const AotSlowPaths *slow, void *owner, std::uint32_t address) {
+        return slow->load16(owner, address);
+    }
+    PSPRECOMP_AOT_SLOW_PATH std::uint32_t slow_load32(const AotSlowPaths *slow, void *owner, std::uint32_t address) {
+        return slow->load32(owner, address);
+    }
+    PSPRECOMP_AOT_SLOW_PATH void slow_store8(const AotSlowPaths *slow, void *owner, std::uint32_t address,
+                                             std::uint8_t value) {
+        slow->store8(owner, address, value);
+    }
+    PSPRECOMP_AOT_SLOW_PATH void slow_store16(const AotSlowPaths *slow, void *owner, std::uint32_t address,
+                                              std::uint16_t value) {
+        slow->store16(owner, address, value);
+    }
+    PSPRECOMP_AOT_SLOW_PATH void slow_store32(const AotSlowPaths *slow, void *owner, std::uint32_t address,
+                                              std::uint32_t value) {
+        slow->store32(owner, address, value);
+    }
+#undef PSPRECOMP_AOT_SLOW_PATH
+
     // Canonicalize and rebase in one step. An address below the RAM base wraps
     // to a value far above any RAM size, so one unsigned compare rejects it
     // along with every out-of-range access.

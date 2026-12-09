@@ -63,6 +63,8 @@ option(PSPRECOMP_NATIVE_AVX2 "Use AVX2 code generation for optimized MSVC builds
 option(PSPRECOMP_HOST_AVX "Use AVX for host-side scalar floor/ceil hot paths on MSVC" ON)
 option(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH
     "Remove per-store write-watch branch from production AOT fast memory" OFF)
+option(PSPRECOMP_AOT_COLD_SLOW_PATHS
+    "Out-of-line, register-preserving slow paths for AOT guest memory accesses (clang)" OFF)
 option(PSPRECOMP_AOT_PRODUCTION_FASTPATHS
     "Compile out AOT chain diagnostic/counter branches for production builds" OFF)
 set(PSPRECOMP_MSVC_CGTHREADS "0" CACHE STRING
@@ -91,6 +93,9 @@ else()
     set(PSPRECOMP_MSVC_MP_FLAG "/MP${PSPRECOMP_MSVC_MP_JOBS}")
 endif()
 
+if(PSPRECOMP_AOT_COLD_SLOW_PATHS)
+    add_compile_definitions(PSPRECOMP_AOT_COLD_SLOW_PATHS=1)
+endif()
 if(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
     add_compile_definitions(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH=1)
 endif()
