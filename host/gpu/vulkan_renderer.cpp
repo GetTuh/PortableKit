@@ -2241,10 +2241,55 @@ struct VulkanRenderer::Impl {
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = image;
         barrier.subresourceRange = {aspect, 0u, 1u, 0u, 1u};
-        barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u,
-                             0u, nullptr, 0u, nullptr, 1u, &barrier);
+        // The stages a layout is used in, not every stage: a barrier from and
+        // to all commands keeps a tiling GPU (PowerVR) from starting the next
+        // render pass's vertex work while the one before is still shading, and
+        // a frame has a dozen short passes (bloom chains) with copies between.
+        // Nothing samples an image outside a fragment or compute shader.
+        // <prefix>_FULL_BARRIERS=1 waits for all commands, as before.
+        static const bool full = portablekit::env("FULL_BARRIERS") != nullptr;
+        LayoutUse source = full ? LayoutUse{} : layout_use(from, false);
+        LayoutUse destination = full ? LayoutUse{} : layout_use(to, true);
+        barrier.srcAccessMask = source.access;
+        barrier.dstAccessMask = destination.access;
+        vkCmdPipelineBarrier(commands, source.stages, destination.stages, 0u, 0u, nullptr, 0u, nullptr, 1u,
+                             &barrier);
+    }
+    struct LayoutUse {
+        VkPipelineStageFlags stages{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+        VkAccessFlags access{VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    };
+    // Where an image in `layout` is used: as the barrier's source, the writes
+    // to make available (reads need only the execution dependency); as its
+    // destination, the accesses to make them visible to.
+    [[nodiscard]] static LayoutUse layout_use(VkImageLayout layout, bool destination) {
+        constexpr VkPipelineStageFlags fragment_tests =
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        switch (layout) {
+        case VK_IMAGE_LAYOUT_UNDEFINED:
+            // An image used again (a texture uploaded anew) may still be read
+            // by earlier commands: they finish first.
+            if (!destination) return {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u};
+            break;
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+            return {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    destination ? VkAccessFlags{VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT}
+                                : VkAccessFlags{VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT}};
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+            return {fragment_tests, destination ? VkAccessFlags{VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT}
+                                                : VkAccessFlags{VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT}};
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            return {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            return {VK_PIPELINE_STAGE_TRANSFER_BIT, destination ? VkAccessFlags{VK_ACCESS_TRANSFER_READ_BIT} : 0u};
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+            return {VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    destination ? VkAccessFlags{VK_ACCESS_SHADER_READ_BIT} : 0u};
+        default:
+            break;
+        }
+        return {};
     }
 
     [[nodiscard]] VkSampler texture_sampler() const { return sharp_textures ? sharp_sampler : sampler; }
