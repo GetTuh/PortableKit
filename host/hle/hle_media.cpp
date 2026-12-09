@@ -170,7 +170,9 @@ MediaState &media() {
 // frame. sceGeListSync and sceGeDrawSync wait for the worker as they wait for
 // a PSP's GE, so the list runs beside whatever the game does between
 // enqueueing it and waiting for it, which a game written for the PSP already
-// keeps clear of what the list reads. <prefix>_PARALLEL_LISTS_SYNC=0 has them
+// keeps clear of what the list reads. Only the calling guest thread waits
+// (parallel_lists_yield()); holding the emulation thread starved the game's
+// sound and movie threads. <prefix>_PARALLEL_LISTS_SYNC=0 has them
 // answer "done" at once instead: more overlap, but the game then rewrites
 // vertices a list has yet to read (black triangles). The worker finishes a list
 // before the next one starts and before anything else on the game's thread
@@ -219,6 +221,18 @@ bool parallel_lists_sync() {
     return on;
 }
 
+// Whether a waiting sceGeListSync or sceGeDrawSync blocks only the calling
+// guest thread while the worker finishes, as on a PSP, so the game's other
+// threads (sound, movies, loading) run meanwhile (the default).
+// <prefix>_PARALLEL_LISTS_YIELD=0 has it hold the whole emulation thread.
+bool parallel_lists_yield() {
+    static const bool on = [] {
+        const char *text = portablekit::env("PARALLEL_LISTS_YIELD");
+        return text == nullptr || *text != '0';
+    }();
+    return on;
+}
+
 bool parallel_lists_active() {
 #if defined(PORTABLEKIT_HAS_RENDERER)
     return parallel_lists_wanted() && media().renderer && media().renderer->available() &&
@@ -227,6 +241,14 @@ bool parallel_lists_active() {
     return false;
 #endif
 }
+
+// <prefix>_TRACE_GE_CALLS: the GE calls, and waits for the list worker and
+// lists on it that take long.
+bool ge_calls_traced() {
+    static const bool trace = portablekit::env("TRACE_GE_CALLS") != nullptr;
+    return trace;
+}
+constexpr double kSlowListMs = 30.0;
 
 void list_worker_main() {
     tls_list_worker = true;
@@ -239,7 +261,13 @@ void list_worker_main() {
             std::function<void()> job = std::move(worker.jobs.front());
             worker.jobs.pop_front();
             lock.unlock();
+            const auto begin = std::chrono::steady_clock::now();
             job();
+            if (ge_calls_traced()) {
+                const double ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+                if (ms > kSlowListMs) std::printf("[gecall] a worker job ran %.1f ms\n", ms);
+            }
             lock.lock();
         }
         worker.busy = false;
@@ -274,6 +302,10 @@ void wait_lists_idle() {
     const perf::Clock::time_point start = perf::Clock::now();
     worker.idle.wait(lock, [&worker] { return !worker.busy && worker.jobs.empty(); });
     perf::add_pacing_time(perf::Clock::now() - start);
+    if (ge_calls_traced()) {
+        const double ms = std::chrono::duration<double, std::milli>(perf::Clock::now() - start).count();
+        if (ms > kSlowListMs) std::printf("[gecall] waited %.1f ms for the list worker\n", ms);
+    }
 }
 
 // The callbacks lists on the worker raised, to the kernel. On the game's thread.
@@ -1148,8 +1180,7 @@ void register_vblank_waits(HleRegistrar &hle) {
 // the real time since the previous one, to see how a game feeds the GE.
 void trace_ge_call(const char *name, std::uint32_t id, std::chrono::steady_clock::time_point start,
                    std::uint32_t list_start = 0u) {
-    static const bool trace = portablekit::env("TRACE_GE_CALLS") != nullptr;
-    if (!trace) return;
+    if (!ge_calls_traced()) return;
     static std::chrono::steady_clock::time_point previous = start;
     const auto now = std::chrono::steady_clock::now();
     std::printf("[gecall] %s %u took %.2f ms, %.2f ms after the previous call ended", name, id,
@@ -1162,6 +1193,20 @@ void trace_ge_call(const char *name, std::uint32_t id, std::chrono::steady_clock
     }
     std::printf("\n");
     previous = now;
+}
+
+// sceGeListSync's answer for list `id` once the worker is idle: 0 = completed,
+// 2 = still stalled (drawing).
+std::uint32_t list_sync_state(std::uint32_t id) {
+    const auto found = media().ge_lists.find(id);
+    return found == media().ge_lists.end() || found->second.done ? 0u : 2u;
+}
+
+// A guest thread's wait for the worker that let the game's other threads run.
+void trace_list_wait(perf::Clock::time_point start) {
+    if (!ge_calls_traced()) return;
+    const double ms = std::chrono::duration<double, std::milli>(perf::Clock::now() - start).count();
+    if (ms > kSlowListMs) std::printf("[gecall] a guest thread waited %.1f ms for the list worker\n", ms);
 }
 
 void register_ge(HleRegistrar &hle) {
@@ -1209,7 +1254,13 @@ void register_ge(HleRegistrar &hle) {
                     return text != nullptr ? std::atoi(text) : 0;
                 }();
                 if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                const auto begin = std::chrono::steady_clock::now();
                 run_ge_list(rt, id);
+                if (ge_calls_traced()) {
+                    const double ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+                    if (ms > kSlowListMs) std::printf("[gecall] list %u ran %.1f ms on the worker\n", id, ms);
+                }
             });
         else run_ge_list(rt, id);
         trace_ge_call("enqueue", id, start, list_start);
@@ -1247,12 +1298,20 @@ void register_ge(HleRegistrar &hle) {
                 kernel().finish(ctx, arg(ctx, 0) + 1u == media().next_ge_list ? 2u : 0u);
                 return;
             }
+            if (!lists_idle() && parallel_lists_yield()) {
+                const std::uint32_t id = arg(ctx, 0);
+                const auto start = perf::Clock::now();
+                kernel().wait_host(ctx, std::nullopt, [id, start](bool) -> std::optional<std::uint32_t> {
+                    if (!lists_idle()) return std::nullopt;
+                    trace_list_wait(start);
+                    join_lists();
+                    return list_sync_state(id);
+                });
+                return;
+            }
         }
         join_lists();
-        auto found = media().ge_lists.find(arg(ctx, 0));
-        // 0 = completed, 2 = still stalled (drawing).
-        const std::uint32_t state = found == media().ge_lists.end() || found->second.done ? 0u : 2u;
-        kernel().finish(ctx, state);
+        kernel().finish(ctx, list_sync_state(arg(ctx, 0)));
     });
     hle.add("sceGe_user", "sceGeDrawSync", [](Runtime &, AllegrexContext &ctx) {
         trace_ge_call(arg(ctx, 0) == 0u ? "drawsync wait" : "drawsync peek", 0u, std::chrono::steady_clock::now());
@@ -1265,6 +1324,17 @@ void register_ge(HleRegistrar &hle) {
             if (arg(ctx, 0) != 0u && !lists_idle()) {
                 deliver_list_interrupts();
                 kernel().finish(ctx, 2u);
+                return;
+            }
+            if (!lists_idle() && parallel_lists_yield()) {
+                const auto start = perf::Clock::now();
+                kernel().wait_host(ctx, std::nullopt, [start](bool) -> std::optional<std::uint32_t> {
+                    if (!lists_idle()) return std::nullopt;
+                    trace_list_wait(start);
+                    join_lists();
+                    std::erase_if(media().ge_lists, [](const auto &item) { return item.second.done; });
+                    return 0u;
+                });
                 return;
             }
         }
