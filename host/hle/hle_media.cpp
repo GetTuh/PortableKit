@@ -1188,7 +1188,18 @@ void register_ge(HleRegistrar &hle) {
         perf::count_display_list();
         const auto start = std::chrono::steady_clock::now();
         const std::uint32_t list_start = arg(ctx, 0) & 0x0FFFFFFFu;
-        if (parallel) post_list_job([&rt, id] { run_ge_list(rt, id); });
+        if (parallel)
+            post_list_job([&rt, id] {
+                // <prefix>_LIST_WORKER_DELAY_MS: each list starts that much
+                // later, so the game runs further ahead of it: what a slow GPU
+                // holding the worker back does, on demand, for testing.
+                static const int delay_ms = [] {
+                    const char *text = portablekit::env("LIST_WORKER_DELAY_MS");
+                    return text != nullptr ? std::atoi(text) : 0;
+                }();
+                if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                run_ge_list(rt, id);
+            });
         else run_ge_list(rt, id);
         trace_ge_call("enqueue", id, start, list_start);
         kernel().finish(ctx, id);
