@@ -325,7 +325,8 @@ function(portablekit_add_game target)
                 "kGeFragmentShader=${PORTABLEKIT_ROOT}/host/gpu/shaders/ge.frag"
                 "kLevelVertexShader=${PORTABLEKIT_ROOT}/host/gpu/shaders/level.vert"
                 "kLevelFragmentShader=${PORTABLEKIT_ROOT}/host/gpu/shaders/level.frag"
-                "kFxaaFragmentShader=${PORTABLEKIT_ROOT}/host/gpu/shaders/fxaa.frag")
+                "kFxaaFragmentShader=${PORTABLEKIT_ROOT}/host/gpu/shaders/fxaa.frag"
+                "kOpaqueFragmentShader=${PORTABLEKIT_ROOT}/host/gpu/shaders/opaque.frag")
             if(ANDROID)
                 # Pre-rotation of the finished frame for a display turned sideways.
                 list(APPEND shaders

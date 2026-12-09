@@ -1081,7 +1081,23 @@ struct VulkanRenderer::Impl {
     void destroy_level_pipeline();
     void record_level(VkCommandBuffer commands, std::uint32_t image_index, float degrees);
     bool create_picture_pipeline(VkShaderModule vertex, VkShaderModule fragment, VkPipelineLayout layout,
-                                 VkRenderPass pass, VkPipeline &pipeline, std::string &error);
+                                 VkRenderPass pass, VkPipeline &pipeline, std::string &error,
+                                 VkColorComponentFlags write_mask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                                                   VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
+    // Opaque picture: on a display plane (VK_KHR_display), the window's alpha
+    // is set to 1 after the game frame is blitted in. The blit copies the GE's
+    // alpha, which is the PSP's stencil, and some display engines (the TrimUI
+    // Smart Pro's) blend the plane by it whatever alpha mode the surface asked
+    // for: dark boxes and streaks over the picture. <prefix>_OPAQUE_PRESENT=0
+    // turns it off.
+    bool opaque_fill{};
+    bool opaque_failed{};
+    VkPipelineLayout opaque_layout{};
+    VkPipeline opaque_pipeline{};
+    VkShaderModule opaque_vertex{};
+    VkShaderModule opaque_fragment{};
+    bool create_opaque_pipeline();
+    void destroy_opaque_pipeline();
     // Antialiasing (video.antialiasing): the game frame is copied into
     // fxaa_input, smoothed into fxaa_output at the internal resolution, and
     // fxaa_output is scaled to the window in its place. One pair serves every
@@ -2854,6 +2870,8 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
 #endif
     if (direct_display) {
         if (!create_display_surface(impl.instance, impl.window, impl.surface, error)) return false;
+        const char *opaque = portablekit::env("OPAQUE_PRESENT");
+        impl.opaque_fill = opaque == nullptr || *opaque != '0';
     } else if (!SDL_Vulkan_CreateSurface(impl.window, impl.instance, nullptr, &impl.surface)) {
         error = std::string("SDL_Vulkan_CreateSurface failed: ") + SDL_GetError();
         return false;
@@ -3868,7 +3886,7 @@ void VulkanRenderer::Impl::record_rotation(VkCommandBuffer commands, std::uint32
 // passes over the finished picture (level horizon, antialiasing).
 bool VulkanRenderer::Impl::create_picture_pipeline(VkShaderModule vertex, VkShaderModule fragment,
                                                    VkPipelineLayout layout, VkRenderPass pass, VkPipeline &pipeline,
-                                                   std::string &error) {
+                                                   std::string &error, VkColorComponentFlags write_mask) {
     std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -3892,8 +3910,7 @@ bool VulkanRenderer::Impl::create_picture_pipeline(VkShaderModule vertex, VkShad
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineColorBlendAttachmentState blend_attachment{};
-    blend_attachment.colorWriteMask =
-        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    blend_attachment.colorWriteMask = write_mask;
     VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blend.attachmentCount = 1u;
     blend.pAttachments = &blend_attachment;
@@ -3915,6 +3932,45 @@ bool VulkanRenderer::Impl::create_picture_pipeline(VkShaderModule vertex, VkShad
     pipeline_info.renderPass = pass;
     return check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1u, &pipeline_info, nullptr, &pipeline),
                  "vkCreateGraphicsPipelines", error);
+}
+
+// The alpha-only pass of opaque_fill, in the interface's render pass. Made the
+// first time it is needed; a failure is logged once and leaves it off.
+bool VulkanRenderer::Impl::create_opaque_pipeline() {
+    if (opaque_pipeline != VK_NULL_HANDLE) return true;
+    if (opaque_failed || ui_render_pass == VK_NULL_HANDLE) return false;
+    std::string error;
+    const auto create_shader = [&](const std::uint32_t *code, std::size_t size, VkShaderModule &module) {
+        VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        info.codeSize = size;
+        info.pCode = code;
+        return check(vkCreateShaderModule(device, &info, nullptr, &module), "vkCreateShaderModule", error);
+    };
+    VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    const bool made =
+        check(vkCreatePipelineLayout(device, &layout_info, nullptr, &opaque_layout), "vkCreatePipelineLayout",
+              error) &&
+        create_shader(kLevelVertexShader, sizeof(kLevelVertexShader), opaque_vertex) &&
+        create_shader(kOpaqueFragmentShader, sizeof(kOpaqueFragmentShader), opaque_fragment) &&
+        create_picture_pipeline(opaque_vertex, opaque_fragment, opaque_layout, ui_render_pass, opaque_pipeline, error,
+                                VK_COLOR_COMPONENT_A_BIT);
+    if (!made) {
+        std::cout << "[render] the picture stays as the game drew its alpha: " << error << std::endl;
+        destroy_opaque_pipeline();
+        opaque_failed = true;
+    }
+    return made;
+}
+
+void VulkanRenderer::Impl::destroy_opaque_pipeline() {
+    if (opaque_pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, opaque_pipeline, nullptr);
+    if (opaque_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, opaque_layout, nullptr);
+    if (opaque_vertex != VK_NULL_HANDLE) vkDestroyShaderModule(device, opaque_vertex, nullptr);
+    if (opaque_fragment != VK_NULL_HANDLE) vkDestroyShaderModule(device, opaque_fragment, nullptr);
+    opaque_pipeline = VK_NULL_HANDLE;
+    opaque_layout = VK_NULL_HANDLE;
+    opaque_vertex = VK_NULL_HANDLE;
+    opaque_fragment = VK_NULL_HANDLE;
 }
 
 // The pass that draws the game's picture turned for Angle + level horizon.
@@ -4490,7 +4546,8 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
             perf::add_overlay_time(perf::Clock::now() - overlay_start);
         }
         VkImageLayout layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        if (draw_ui && image_index < ui_framebuffers.size()) {
+        const bool opaque = opaque_fill && source != VK_NULL_HANDLE && create_opaque_pipeline();
+        if ((draw_ui || opaque) && image_index < ui_framebuffers.size()) {
             transition(commands, target, layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -4499,7 +4556,16 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
             pass.renderArea = {{0, 0}, swapchain_extent};
             vkCmdBeginRenderPass(commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
             perf::count_render_pass();
-            ImGui_ImplVulkan_RenderDrawData(ui, commands);
+            if (opaque) {
+                const VkViewport viewport{0.0f, 0.0f, static_cast<float>(swapchain_extent.width),
+                                          static_cast<float>(swapchain_extent.height), 0.0f, 1.0f};
+                const VkRect2D scissor{{0, 0}, swapchain_extent};
+                vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, opaque_pipeline);
+                vkCmdSetViewport(commands, 0u, 1u, &viewport);
+                vkCmdSetScissor(commands, 0u, 1u, &scissor);
+                vkCmdDraw(commands, 3u, 1u, 0u, 0u);
+            }
+            if (draw_ui) ImGui_ImplVulkan_RenderDrawData(ui, commands);
             vkCmdEndRenderPass(commands);
         }
         if (!capture_path.empty() && (swapchain_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u) {
@@ -9939,6 +10005,7 @@ void VulkanRenderer::shutdown() {
     impl.ui_ready = false;
     impl.destroy_swapchain_views();
     impl.destroy_level_pipeline();
+    impl.destroy_opaque_pipeline();
     impl.destroy_fxaa_pipeline();
 #if defined(__ANDROID__)
     impl.destroy_rotation_pipeline();
