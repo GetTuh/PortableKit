@@ -2300,7 +2300,7 @@ struct VulkanRenderer::Impl {
     // `writes_depth`: the draw that starts the pass writes depth, so the pass
     // must keep it.
     void begin_pass(std::uint32_t address, std::uint32_t overwritten = 0u, bool writes_depth = true);
-    void end_pass();
+    void end_pass(const char *why = "other");
     VkPipeline pipeline_for(const PipelineKey &key);
     Texture &texture_for(const GuestMemory &memory, const DrawCall &call);
     void trace_framebuffer_texture(const DrawCall &call);
@@ -2340,6 +2340,15 @@ struct VulkanRenderer::Impl {
         std::uint64_t used_frame{~0ull};
     };
     std::vector<Extract> extracts;
+    // Extract ahead: as the renderer leaves a target (outside any render
+    // pass), the parts of it the frame before extracted, which its draws since
+    // made stale, are copied again, so the draw that samples one later finds
+    // it made and does not end its own pass for the copy. A game that samples
+    // the same parts of a finished buffer every frame (a bloom or blur chain)
+    // then no longer cuts the pass it draws them into. A guess wrong only costs
+    // a copy: a part drawn over again is out of date and extracted as before.
+    // <prefix>_NO_EXTRACT_AHEAD=1 turns it off.
+    void extract_ahead(std::uint32_t address);
     // A framebuffer the game points at inside another's area, with the same
     // row length and format: on the PSP the same memory, so the same target,
     // drawn at an offset. God of War: Ghost of Sparta draws each character's
@@ -4873,9 +4882,12 @@ void VulkanRenderer::Impl::begin_pass(std::uint32_t address, std::uint32_t overw
     pass_active = true;
 }
 
-void VulkanRenderer::Impl::end_pass() {
+void VulkanRenderer::Impl::end_pass(const char *why) {
     flush_group();
     if (!pass_active) return;
+    static const bool trace_passes = portablekit::env("TRACE_PASSES") != nullptr;
+    if (trace_passes)
+        std::printf("[pass] frame %llu end 0x%08x: %s\n", static_cast<unsigned long long>(frames), current_target, why);
     vkCmdEndRenderPass(command_buffer);
     pass_active = false;
 }
@@ -5866,7 +5878,7 @@ VkDescriptorSet VulkanRenderer::Impl::framebuffer_descriptor(const FramebufferTe
                    r.offset.y + static_cast<std::int32_t>(r.extent.height);
     });
     if (!held) {
-        end_pass();
+        end_pass("a framebuffer sampled");
         transition(command_buffer, target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         transition(command_buffer, target.copy,
@@ -5987,7 +5999,7 @@ VkDescriptorSet VulkanRenderer::Impl::framebuffer_extract(const FramebufferTextu
         }
         slot = &extracts.back();
     }
-    end_pass();
+    end_pass("a framebuffer extracted");
     transition(command_buffer, target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     transition(command_buffer, slot->image,
@@ -6012,6 +6024,47 @@ VkDescriptorSet VulkanRenderer::Impl::framebuffer_extract(const FramebufferTextu
     slot->offset = offset;
     slot->used_frame = frames;
     return slot->descriptors[opaque ? 1u : 0u];
+}
+
+void VulkanRenderer::Impl::extract_ahead(std::uint32_t address) {
+    static const bool off = portablekit::env("NO_EXTRACT_AHEAD") != nullptr;
+    if (off || pass_active || frames == 0u) return;
+    const auto found = targets.find(address);
+    if (found == targets.end() || !found->second.initialized) return;
+    Target &target = found->second;
+    bool source_ready = false;
+    for (Extract &e : extracts) {
+        if (!e.valid || e.target != &target || e.serial == target.draw_serial || e.used_frame + 1u != frames) continue;
+        if (!source_ready) {
+            transition(command_buffer, target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            source_ready = true;
+        }
+        transition(command_buffer, e.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+        region.dstSubresource = region.srcSubresource;
+        region.srcOffset = {e.offset.x, e.offset.y, 0};
+        region.dstOffset = {0, 0, 0};
+        region.extent = {e.extent.width, e.extent.height, 1u};
+        vkCmdCopyImage(command_buffer, target.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+        perf::count_target_copy();
+        transition(command_buffer, e.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        e.serial = target.draw_serial;
+        // Taken for this frame: no other extract reuses the slot meanwhile.
+        e.used_frame = frames;
+        static const bool trace_passes = portablekit::env("TRACE_PASSES") != nullptr;
+        if (trace_passes)
+            std::printf("[pass] frame %llu extract ahead from 0x%08x: %ux%u at %d,%d\n",
+                        static_cast<unsigned long long>(frames), address, e.extent.width, e.extent.height, e.offset.x,
+                        e.offset.y);
+    }
+    if (source_ready)
+        transition(command_buffer, target.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 }
 
 std::optional<VulkanRenderer::Impl::TargetAlias> VulkanRenderer::Impl::alias_for(const RenderTarget &drawn) {
@@ -7156,7 +7209,7 @@ void VulkanRenderer::present_ui(bool show_game) {
     Impl &impl = *impl_;
     if (!impl.ready) return;
     if (!impl.recording) begin_frame();
-    impl.end_pass();
+    impl.end_pass("interface");
     VkImage source = VK_NULL_HANDLE;
     if (show_game) {
         if (const auto shown = impl.targets.find(impl.presented_target); shown != impl.targets.end())
@@ -7274,7 +7327,7 @@ void VulkanRenderer::upload_frame_now(std::uint32_t display_address, const std::
                                       std::uint32_t height, std::uint32_t stride) {
     Impl &impl = *impl_;
     if (!impl.recording) begin_frame();
-    impl.end_pass();
+    impl.end_pass("frame upload");
     std::string error;
     if (impl.upload_extent.width != width || impl.upload_extent.height != height) {
         // Nothing recorded so far this frame uses the old image yet.
@@ -8316,9 +8369,9 @@ void VulkanRenderer::draw(const DrawCall &call, const GuestDraw &guest, const Gu
     // A draw that writes depth, or uses the stencil, into a pass begun without
     // the depth and stencil attachment: the pass ends and one with it begins.
     const bool uses_depth_attachment = key.depth_write || key.stencil;
-    if (uses_depth_attachment && impl.pass_active && impl.pass_depthless) impl.end_pass();
+    if (uses_depth_attachment && impl.pass_active && impl.pass_depthless) impl.end_pass("depth needed");
     if (!impl.pass_active || impl.current_target != call.target.color_address) {
-        impl.end_pass();
+        impl.end_pass("no pass or another target");
         // A clear that covers the whole screen, first in its pass, writes
         // every pixel of what it clears: nothing needs loading for it.
         std::uint32_t overwritten = 0u;
@@ -8338,6 +8391,7 @@ void VulkanRenderer::draw(const DrawCall &call, const GuestDraw &guest, const Gu
                 if ((call.clear_flags & 4u) != 0u) overwritten |= 2u;
             }
         }
+        if (impl.current_target != call.target.color_address) impl.extract_ahead(impl.current_target);
         impl.begin_pass(call.target.color_address, overwritten, uses_depth_attachment);
         if (!impl.pass_active) return;
     }
@@ -8465,7 +8519,7 @@ void VulkanRenderer::draw(const DrawCall &call, const GuestDraw &guest, const Gu
         target.area_frame = Impl::area_union(target.area_frame, reach);
         if (!Impl::area_holds(impl.pass_area, reach)) {
             const std::uint32_t overwritten = impl.pass_drawn ? 0u : impl.pass_overwritten;
-            impl.end_pass();
+            impl.end_pass("area grows");
             impl.begin_pass(call.target.color_address, overwritten, uses_depth_attachment);
             if (!impl.pass_active) return;
         }
@@ -8629,7 +8683,7 @@ void VulkanRenderer::read_back_framebuffer(std::uint32_t source, GuestMemory &me
     // waits for it.
     impl.sync();
     if (!impl.recording) begin_frame();
-    impl.end_pass();
+    impl.end_pass("read back");
     impl.record_writeback(found);
     Impl::FrameSlot &frame = impl.slots[impl.slot];
     if (!frame.writeback_in_flight) return;
@@ -8870,7 +8924,7 @@ void VulkanRenderer::Impl::record_draw_for_replay(const DrawCall &call, bool use
 // frame interpolation the presents between flips show it.
 void VulkanRenderer::Impl::submit_frame() {
     const perf::SplitScope split(perf::Split::Present);
-    end_pass();
+    end_pass("submit");
     end_gpu_segment(command_buffer);
     slots[slot].gpu_timer_pending = gpu_timer_used;
     vkEndCommandBuffer(command_buffer);
@@ -9596,7 +9650,7 @@ bool VulkanRenderer::present_frame(std::uint32_t display_address,
                                    std::optional<std::chrono::steady_clock::time_point> moment) {
     Impl &impl = *impl_;
     if (!impl.recording) begin_frame();
-    impl.end_pass();
+    impl.end_pass("present");
 
     static const bool trace3d = portablekit::env("TRACE_3D") != nullptr;
     static const bool trace_camera = portablekit::env("TRACE_CAMERA") != nullptr;
