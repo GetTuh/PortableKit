@@ -1120,6 +1120,15 @@ struct VulkanRenderer::Impl {
     // for: dark boxes and streaks over the picture. <prefix>_OPAQUE_PRESENT=0
     // turns it off.
     bool opaque_fill{};
+    // On a display plane (VK_KHR_display) each acquire also signals this
+    // fence, and the CPU waits for it before the frame is submitted; each
+    // present waits for its frame's fence. PowerVR's driver on a TrimUI Smart
+    // Pro honours neither the acquire semaphore nor the present's: the GPU drew
+    // into the image still being shown and the display showed images not yet
+    // finished, a staircase of new and old tiles (the intro movie).
+    // <prefix>_ACQUIRE_FENCE=0 relies on the semaphores alone.
+    bool acquire_fence_wanted{};
+    VkFence acquire_fence{};
     bool opaque_failed{};
     VkPipelineLayout opaque_layout{};
     VkPipeline opaque_pipeline{};
@@ -3057,6 +3066,8 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
         if (!create_display_surface(impl.instance, impl.window, impl.surface, error)) return false;
         const char *opaque = portablekit::env("OPAQUE_PRESENT");
         impl.opaque_fill = opaque == nullptr || *opaque != '0';
+        const char *fence = portablekit::env("ACQUIRE_FENCE");
+        impl.acquire_fence_wanted = fence == nullptr || *fence != '0';
     } else if (!SDL_Vulkan_CreateSurface(impl.window, impl.instance, nullptr, &impl.surface)) {
         error = std::string("SDL_Vulkan_CreateSurface failed: ") + SDL_GetError();
         return false;
@@ -4682,9 +4693,23 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
 #endif
     ) {
         const perf::Clock::time_point acquire_start = perf::Clock::now();
+        // An acquire can wait for the display to give an image back, which
+        // needs a present the submit thread has not made yet: that present
+        // goes first, or both threads wait for each other (a frozen picture
+        // once frames are quick, as in the menu).
+        drain_submits();
+        if (acquire_fence_wanted && acquire_fence == VK_NULL_HANDLE) {
+            VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            if (vkCreateFence(device, &fence_info, nullptr, &acquire_fence) != VK_SUCCESS) acquire_fence_wanted = false;
+        }
+        const VkFence released = acquire_fence_wanted ? acquire_fence : VK_NULL_HANDLE;
         {
             const std::lock_guard swapchain_guard(swapchain_mutex);
-            acquired = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquire, VK_NULL_HANDLE, &image_index);
+            acquired = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquire, released, &image_index);
+        }
+        if (released != VK_NULL_HANDLE && (acquired == VK_SUCCESS || acquired == VK_SUBOPTIMAL_KHR)) {
+            wait_fence(released, "the display giving an image back");
+            vkResetFences(device, 1u, &released);
         }
         perf::add_wait_time(perf::Clock::now() - acquire_start, perf::Stall::Acquire);
         if (acquired == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty = true;
@@ -4828,6 +4853,12 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
             }
             perf::add_wait_time(perf::Clock::now() - submit_start, perf::Stall::Submit);
             if (!can_present) return;
+            // Not wait_fence(): that waits for this thread's own job first.
+            if (acquire_fence_wanted &&
+                vkWaitForFences(device, 1u, &fence, VK_TRUE, UINT64_MAX) == VK_ERROR_DEVICE_LOST) {
+                submit_lost = "a frame before its present";
+                return;
+            }
             VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
             present.waitSemaphoreCount = 1u;
             present.pWaitSemaphores = &finished;
@@ -4860,6 +4891,7 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
         present.swapchainCount = 1u;
         present.pSwapchains = &swapchain;
         present.pImageIndices = &image_index;
+        if (acquire_fence_wanted && fence != VK_NULL_HANDLE) wait_fence(fence, "a frame before its present");
         const perf::Clock::time_point present_start = perf::Clock::now();
         VkResult presented = VK_SUCCESS;
         {
@@ -7441,6 +7473,7 @@ void VulkanRenderer::set_ui_draw_data(ImDrawData *draw_data) {
         for (ImTextureData *texture : *draw_data->Textures) pending = pending || texture->Status != ImTextureStatus_OK;
         if (pending) {
             impl.sync();
+            impl.drain_submits();  // the update submits to the queue the submit thread uses
             for (ImTextureData *texture : *draw_data->Textures)
                 if (texture->Status != ImTextureStatus_OK) ImGui_ImplVulkan_UpdateTexture(texture);
         }
@@ -10463,6 +10496,7 @@ void VulkanRenderer::shutdown() {
     for (Impl::FrameSlot &frame : impl.slots) vkDestroyFence(impl.device, frame.fence, nullptr);
     if (impl.gpu_timer != VK_NULL_HANDLE) vkDestroyQueryPool(impl.device, impl.gpu_timer, nullptr);
     if (impl.pass_timer != VK_NULL_HANDLE) vkDestroyQueryPool(impl.device, impl.pass_timer, nullptr);
+    if (impl.acquire_fence != VK_NULL_HANDLE) vkDestroyFence(impl.device, impl.acquire_fence, nullptr);
     impl.destroy_upload_buffer();
     vkDestroyCommandPool(impl.device, impl.command_pool, nullptr);
     vkDestroySwapchainKHR(impl.device, impl.swapchain, nullptr);
