@@ -155,6 +155,14 @@ void decode_raw_vertex() {
 }
 #endif
 
+// What the draw uses, set when its pipeline is made (PipelineKey::vertex in
+// vulkan_renderer.cpp), so the compiler drops the rest; -1 decides it per
+// vertex from the push constants and the environment block. Bits: 0 through,
+// 1 lighting, 2 generated texture coordinates, 3 fog; light i at 4 + 5i:
+// enabled, then its type (2 bits), then its kind (2 bits).
+layout(constant_id = 0) const int kVertexVariant = -1;
+const bool kGenericVertex = kVertexVariant < 0;
+
 // u, v and q: the GE's projection mapping divides by q per pixel; every
 // other draw has q = 1.
 layout(location = 0) out vec3 frag_texcoord;
@@ -253,9 +261,10 @@ void light_vertex(out vec4 color, out vec3 separate_specular) {
     vec3 sum = object.emissive.rgb + lighting.ambient.rgb * ambient_material.rgb;
     vec3 specular = vec3(0.0);
     for (int i = 0; i < 4; ++i) {
-        if (lighting.light_position[i].w < 0.5) continue;
-        int type = int(lighting.light_direction[i].w + 0.5);
-        int kind = int(lighting.light_attenuation[i].w + 0.5);
+        const int bits = (kVertexVariant >> (4 + 5 * i)) & 31;
+        if (kGenericVertex ? lighting.light_position[i].w < 0.5 : (bits & 1) == 0) continue;
+        int type = kGenericVertex ? int(lighting.light_direction[i].w + 0.5) : (bits >> 1) & 3;
+        int kind = kGenericVertex ? int(lighting.light_attenuation[i].w + 0.5) : (bits >> 3) & 3;
         vec3 to_light = lighting.light_position[i].xyz;
         float scale = 1.0;
         if (type != 0) {
@@ -303,7 +312,7 @@ void main() {
     frag_specular = vec3(0.0);
     frag_fog = 1.0;
     frag_uv_rect = vec4(-1e30, -1e30, 1e30, 1e30);
-    if (push.viewport.z > 0.5) {
+    if (kGenericVertex ? push.viewport.z > 0.5 : (kVertexVariant & 1) != 0) {
         vec4 rect = vec4(in_normal.xy, in_normal.z, in_position.w);
         frag_uv_rect = vec4(rect.xy * push.uv_transform.xy + push.uv_transform.zw,
                             rect.zw * push.uv_transform.xy + push.uv_transform.zw);
@@ -312,11 +321,11 @@ void main() {
         gl_Position = vec4(ndc, clamp(in_position.z / 65535.0, 0.0, 1.0), 1.0);
     } else {
         int enables = int(push.viewport.w + 0.5);
-        if ((enables & 2) != 0) light_vertex(frag_color, frag_specular);
-        if ((enables & 4) != 0) frag_texcoord = generate_texcoord();
+        if (kGenericVertex ? (enables & 2) != 0 : (kVertexVariant & 2) != 0) light_vertex(frag_color, frag_specular);
+        if (kGenericVertex ? (enables & 4) != 0 : (kVertexVariant & 4) != 0) frag_texcoord = generate_texcoord();
         // Fog runs linearly from 1 (clear) to 0 (fogged) with view-space z,
         // which is negative in front of the camera: (z + end) * scale.
-        if ((enables & 1) != 0)
+        if (kGenericVertex ? (enables & 1) != 0 : (kVertexVariant & 8) != 0)
             frag_fog = (dot(push.view_z, vec4(in_position.xyz, 1.0)) + lighting.fog.x) * lighting.fog.y;
         vec4 clip = push.transform * vec4(in_position.xyz, 1.0);
         // PSP clip space follows OpenGL with z in [-w, w]; Vulkan clips against

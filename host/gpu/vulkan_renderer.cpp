@@ -304,6 +304,10 @@ struct PipelineKey {
     // What the fragment shader's draw uses (kVariant in ge.frag), or -1 for
     // the shader that decides it per pixel.
     std::int32_t fragment{-1};
+    // What the vertex shader's draw uses (kVertexVariant in ge.vert): through
+    // or transformed, lighting, generated coordinates, fog, and each light's
+    // enable, type and kind. -1 for the shader that decides per vertex.
+    std::int32_t vertex{-1};
     // The raw vertex shader, which decodes the guest's vertex bytes, and its
     // check build (<prefix>_CHECK_GPU_DECODE).
     bool raw{};
@@ -6486,8 +6490,8 @@ void VulkanRenderer::Impl::save_pipeline_cache() {
 namespace {
 
 constexpr std::uint32_t kPipelineKeysMagic = 0x4B504B59u;  // "YKPK"
-constexpr std::uint32_t kPipelineKeysVersion = 3u;
-constexpr std::uint32_t kPipelineKeyWords = 15u;
+constexpr std::uint32_t kPipelineKeysVersion = 4u;
+constexpr std::uint32_t kPipelineKeyWords = 16u;
 constexpr std::uint32_t kMaxPipelineKeys = 4096u;
 
 std::array<std::uint32_t, kPipelineKeyWords> key_words(const PipelineKey &key) {
@@ -6497,7 +6501,7 @@ std::array<std::uint32_t, kPipelineKeyWords> key_words(const PipelineKey &key) {
             (key.stencil ? 1u : 0u) | key.stencil_function << 1u | key.stencil_fail << 4u |
                 key.stencil_depth_fail << 7u | key.stencil_pass << 10u,
             key.stencil_reference | key.stencil_compare_mask << 8u | key.stencil_write_mask << 16u,
-            static_cast<std::uint32_t>(key.fragment)};
+            static_cast<std::uint32_t>(key.fragment), static_cast<std::uint32_t>(key.vertex)};
 }
 
 PipelineKey key_from(const std::array<std::uint32_t, kPipelineKeyWords> &words) {
@@ -6523,6 +6527,7 @@ PipelineKey key_from(const std::array<std::uint32_t, kPipelineKeyWords> &words) 
     key.stencil_compare_mask = (words[13] >> 8u) & 0xFFu;
     key.stencil_write_mask = (words[13] >> 16u) & 0xFFu;
     key.fragment = static_cast<std::int32_t>(words[14]);
+    key.vertex = static_cast<std::int32_t>(words[15]);
     return key;
 }
 
@@ -6760,6 +6765,14 @@ VkPipeline VulkanRenderer::Impl::create_pipeline(const PipelineKey &key) const {
     specialization.dataSize = sizeof(constants);
     specialization.pData = &constants;
     stages[1].pSpecializationInfo = &specialization;
+    // kVertexVariant in ge.vert.
+    const VkSpecializationMapEntry vertex_entry{0u, 0u, sizeof(std::int32_t)};
+    VkSpecializationInfo vertex_specialization{};
+    vertex_specialization.mapEntryCount = 1u;
+    vertex_specialization.pMapEntries = &vertex_entry;
+    vertex_specialization.dataSize = sizeof(key.vertex);
+    vertex_specialization.pData = &key.vertex;
+    stages[0].pSpecializationInfo = &vertex_specialization;
 
     VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     info.stageCount = static_cast<std::uint32_t>(stages.size());
@@ -8683,6 +8696,26 @@ void VulkanRenderer::draw(const DrawCall &call, const GuestDraw &guest, const Gu
         if (fogged) variant |= 256;
         if (key.alpha_test) variant |= (static_cast<int>(push.texture_params[3] + 0.5f) & 7) << 9;
         key.fragment = variant;
+        // And the vertex shader's (kVertexVariant in ge.vert), from the push
+        // constants and the lights the environment block holds.
+        std::int32_t vertex = 0;
+        const int enables = static_cast<int>(push.viewport[3] + 0.5f);
+        if (push.viewport[2] > 0.5f) {
+            vertex |= 1;
+        } else {
+            if ((enables & 2) != 0) {
+                vertex |= 2;
+                for (std::size_t i = 0; i < call.lighting.lights.size() && i < 4u; ++i) {
+                    const LightState &light = call.lighting.lights[i];
+                    if (!light.enabled) continue;
+                    const int bits = 1 | static_cast<int>(light.type & 3u) << 1 | static_cast<int>(light.kind & 3u) << 3;
+                    vertex |= bits << (4 + 5 * static_cast<int>(i));
+                }
+            }
+            if ((enables & 4) != 0) vertex |= 4;
+            if ((enables & 1) != 0) vertex |= 8;
+        }
+        key.vertex = vertex;
         // <prefix>_TRACE_SHADER_VARIANTS: every 600 frames, the draws of each
         // version, most first.
         static const bool trace_variants = portablekit::env("TRACE_SHADER_VARIANTS") != nullptr;
