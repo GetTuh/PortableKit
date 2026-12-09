@@ -43,6 +43,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -300,6 +301,9 @@ struct PipelineKey {
     // The fragment shader's alpha test (kAlphaTest in ge.frag). Draws without
     // one get a pipeline whose shader cannot discard.
     bool alpha_test{true};
+    // What the fragment shader's draw uses (kVariant in ge.frag), or -1 for
+    // the shader that decides it per pixel.
+    std::int32_t fragment{-1};
     // The raw vertex shader, which decodes the guest's vertex bytes, and its
     // check build (<prefix>_CHECK_GPU_DECODE).
     bool raw{};
@@ -6450,8 +6454,8 @@ void VulkanRenderer::Impl::save_pipeline_cache() {
 namespace {
 
 constexpr std::uint32_t kPipelineKeysMagic = 0x4B504B59u;  // "YKPK"
-constexpr std::uint32_t kPipelineKeysVersion = 2u;
-constexpr std::uint32_t kPipelineKeyWords = 14u;
+constexpr std::uint32_t kPipelineKeysVersion = 3u;
+constexpr std::uint32_t kPipelineKeyWords = 15u;
 constexpr std::uint32_t kMaxPipelineKeys = 4096u;
 
 std::array<std::uint32_t, kPipelineKeyWords> key_words(const PipelineKey &key) {
@@ -6460,7 +6464,8 @@ std::array<std::uint32_t, kPipelineKeyWords> key_words(const PipelineKey &key) {
             key.cull_clockwise ? 1u : 0u, key.color_mask, key.alpha_test ? 1u : 0u, key.raw ? 1u : 0u,
             (key.stencil ? 1u : 0u) | key.stencil_function << 1u | key.stencil_fail << 4u |
                 key.stencil_depth_fail << 7u | key.stencil_pass << 10u,
-            key.stencil_reference | key.stencil_compare_mask << 8u | key.stencil_write_mask << 16u};
+            key.stencil_reference | key.stencil_compare_mask << 8u | key.stencil_write_mask << 16u,
+            static_cast<std::uint32_t>(key.fragment)};
 }
 
 PipelineKey key_from(const std::array<std::uint32_t, kPipelineKeyWords> &words) {
@@ -6485,6 +6490,7 @@ PipelineKey key_from(const std::array<std::uint32_t, kPipelineKeyWords> &words) 
     key.stencil_reference = words[13] & 0xFFu;
     key.stencil_compare_mask = (words[13] >> 8u) & 0xFFu;
     key.stencil_write_mask = (words[13] >> 16u) & 0xFFu;
+    key.fragment = static_cast<std::int32_t>(words[14]);
     return key;
 }
 
@@ -6708,14 +6714,19 @@ VkPipeline VulkanRenderer::Impl::create_pipeline(const PipelineKey &key) const {
     blend.attachmentCount = 1u;
     blend.pAttachments = &blend_attachment;
 
-    // kAlphaTest in ge.frag.
-    const VkBool32 alpha_test = key.alpha_test ? VK_TRUE : VK_FALSE;
-    const VkSpecializationMapEntry alpha_entry{0u, 0u, sizeof(VkBool32)};
+    // kAlphaTest and kVariant in ge.frag.
+    struct {
+        VkBool32 alpha_test;
+        std::int32_t variant;
+    } constants{key.alpha_test ? VK_TRUE : VK_FALSE, key.fragment};
+    const std::array<VkSpecializationMapEntry, 2> entries{
+        VkSpecializationMapEntry{0u, offsetof(decltype(constants), alpha_test), sizeof(VkBool32)},
+        VkSpecializationMapEntry{1u, offsetof(decltype(constants), variant), sizeof(std::int32_t)}};
     VkSpecializationInfo specialization{};
-    specialization.mapEntryCount = 1u;
-    specialization.pMapEntries = &alpha_entry;
-    specialization.dataSize = sizeof(alpha_test);
-    specialization.pData = &alpha_test;
+    specialization.mapEntryCount = static_cast<std::uint32_t>(entries.size());
+    specialization.pMapEntries = entries.data();
+    specialization.dataSize = sizeof(constants);
+    specialization.pData = &constants;
     stages[1].pSpecializationInfo = &specialization;
 
     VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
@@ -8533,9 +8544,6 @@ void VulkanRenderer::draw(const DrawCall &call, const GuestDraw &guest, const Gu
     static const bool no_depth = portablekit::env("NO_DEPTH") != nullptr;
     if (no_cull) key.cull = false;
     if (no_depth && !call.clear_mode) key.depth_test = false;
-    VkPipeline pipeline = impl.pipeline_for(key);
-    if (pipeline == VK_NULL_HANDLE) return;
-
     PushConstants push{};
     push.transform = multiply(call.projection, view_world);
     push.viewport = {static_cast<float>(kPspWidth), static_cast<float>(kPspHeight), call.through ? 1.0f : 0.0f,
@@ -8617,6 +8625,52 @@ void VulkanRenderer::draw(const DrawCall &call, const GuestDraw &guest, const Gu
                                                    : impl.texture_descriptor(guest.texture, call);
         }
     }
+
+    // The fragment shader for what this draw uses (kVariant in ge.frag), now
+    // that its texture, and so its push constants, are settled.
+    // <prefix>_NO_SHADER_VARIANTS=1 gives every draw the shader that decides
+    // per pixel, as before.
+    static const bool no_shader_variants = portablekit::env("NO_SHADER_VARIANTS") != nullptr;
+    if (!no_shader_variants) {
+        std::int32_t variant = 0;
+        if (push.texture_params[0] > 0.5f) {
+            const int flags = static_cast<int>(push.texture_params[0] + 0.5f);
+            variant |= 1;
+            variant |= std::min(static_cast<int>(push.texture_params[1] + 0.5f), 3) << 1;
+            if ((flags & 2) != 0) variant |= 8;
+            if ((flags & 4) != 0) variant |= 16;
+            // q is other than 1 only for generated coordinates.
+            if (texgen && !call.through) variant |= 32;
+            // The texel rectangle of through-mode tiles changes nothing at
+            // 1x; see clamp_through_quad().
+            if (call.through && (impl.target_extent.width != kPspWidth || impl.target_extent.height != kPspHeight))
+                variant |= 64;
+        }
+        if (lit && !call.through) variant |= 128;
+        if (fogged) variant |= 256;
+        if (key.alpha_test) variant |= (static_cast<int>(push.texture_params[3] + 0.5f) & 7) << 9;
+        key.fragment = variant;
+        // <prefix>_TRACE_SHADER_VARIANTS: every 600 frames, the draws of each
+        // version, most first.
+        static const bool trace_variants = portablekit::env("TRACE_SHADER_VARIANTS") != nullptr;
+        if (trace_variants) {
+            static std::map<std::int32_t, std::uint64_t> counts;
+            static std::uint64_t since = impl.frames;
+            ++counts[variant];
+            if (impl.frames >= since + 600u) {
+                std::vector<std::pair<std::uint64_t, std::int32_t>> sorted;
+                for (const auto &[v, n] : counts) sorted.emplace_back(n, v);
+                std::sort(sorted.rbegin(), sorted.rend());
+                std::printf("[variants] frame %llu:", static_cast<unsigned long long>(impl.frames));
+                for (const auto &[n, v] : sorted) std::printf(" 0x%03x=%llu", v, static_cast<unsigned long long>(n));
+                std::printf("\n");
+                counts.clear();
+                since = impl.frames;
+            }
+        }
+    }
+    VkPipeline pipeline = impl.pipeline_for(key);
+    if (pipeline == VK_NULL_HANDLE) return;
 
     // A draw that writes depth into a pass begun without it: the pass ends and
     // one that keeps depth begins.
