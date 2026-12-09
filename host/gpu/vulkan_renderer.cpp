@@ -7399,11 +7399,41 @@ void VulkanRenderer::submit_draw(const DrawCall &call, DrawCall *take, const Gue
         impl.prepare_texture(memory, call, guest.texture);
     PreparedDraw *prepared = draw_pool_->take();
     prepared->renderer = this;
-    // Copied into the pooled draw's own buffers, which keep their size from
-    // one use to the next. Swapping buffers with GeState instead made it
-    // decode into smaller ones and grow them again, twice the decoding time.
-    static_cast<void>(take);
-    prepared->call = call;
+    // The vertices and indices change hands with the pooled draw's buffers
+    // when those are at least as large as what the call holds, so GeState
+    // gets back buffers that fit what it decodes; otherwise they are copied
+    // into the pooled ones, which grow to fit and keep that size. (Swapping
+    // whatever the sizes made GeState decode into small buffers and grow
+    // them again, twice the decoding time.) <prefix>_DRAW_COPY=1 always copies.
+    static const bool always_copy = portablekit::env("DRAW_COPY") != nullptr;
+    DrawCall *const own = always_copy ? nullptr : take;
+    if (own == nullptr) {
+        prepared->call = call;
+    } else {
+        std::vector<Vertex> vertices = std::move(own->vertices);
+        std::vector<std::uint16_t> indices = std::move(own->indices);
+        std::vector<Vertex> pooled_vertices = std::move(prepared->call.vertices);
+        std::vector<std::uint16_t> pooled_indices = std::move(prepared->call.indices);
+        prepared->call = call;  // everything but the two buffers, moved out
+        if (pooled_vertices.capacity() >= vertices.size()) {
+            prepared->call.vertices = std::move(vertices);
+            vertices = std::move(pooled_vertices);
+            vertices.clear();
+        } else {
+            pooled_vertices.assign(vertices.begin(), vertices.end());
+            prepared->call.vertices = std::move(pooled_vertices);
+        }
+        if (pooled_indices.capacity() >= indices.size()) {
+            prepared->call.indices = std::move(indices);
+            indices = std::move(pooled_indices);
+            indices.clear();
+        } else {
+            pooled_indices.assign(indices.begin(), indices.end());
+            prepared->call.indices = std::move(pooled_indices);
+        }
+        own->vertices = std::move(vertices);
+        own->indices = std::move(indices);
+    }
     if (call.raw_vertices != nullptr) {
         // GPU vertex decode: the guest's vertex bytes, smaller than decoded
         // vertices and not decoded here at all.
