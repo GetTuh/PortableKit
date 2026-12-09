@@ -76,6 +76,13 @@ struct AotSlowPaths {
 // by the constructor, so a view stays valid across nested AOT/HLE calls.
 class AotFastView {
 public:
+    // With PSPRECOMP_AOT_MEMORY_WINDOW, ram_data_ is not main RAM but the base
+    // of a host window laid out like the PSP's address space (GuestMemory
+    // maps RAM, EDRAM and its mirrors, and the scratchpad into it): every
+    // access is the address with its cache bits masked, added to the base. No
+    // compare and no call, so the values the generated code works with stay
+    // in host registers across guest loads and stores. An address the PSP has
+    // no memory at faults instead of throwing.
     AotFastView() = default;
     AotFastView(void *owner, const AotSlowPaths *slow, std::uint8_t *ram_data, std::uint32_t limit8,
                 std::uint32_t limit16, std::uint32_t limit32, bool write_watch) noexcept
@@ -83,21 +90,42 @@ public:
           ram_limit32_(limit32), write_watch_enabled_(write_watch) {}
 
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint8_t aot_load8(std::uint32_t address) const {
+#if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+        return ram_data_[address & 0x1FFFFFFFu];
+#else
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit8_) return ram_data_[offset];
         return slow_load8(slow_, owner_, address);
+#endif
     }
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint16_t aot_load16(std::uint32_t address) const {
+#if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+        return read_le16(ram_data_ + (address & 0x1FFFFFFFu));
+#else
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit16_) return read_le16(ram_data_ + offset);
         return slow_load16(slow_, owner_, address);
+#endif
     }
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint32_t aot_load32(std::uint32_t address) const {
+#if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+        return read_le32(ram_data_ + (address & 0x1FFFFFFFu));
+#else
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit32_) return read_le32(ram_data_ + offset);
         return slow_load32(slow_, owner_, address);
+#endif
     }
     PSPRECOMP_CORPUS_FORCEINLINE void aot_store8(std::uint32_t address, std::uint8_t value) const {
+#if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+#if !defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
+        if (write_watch_enabled_) {
+            slow_store8(slow_, owner_, address, value);
+            return;
+        }
+#endif
+        ram_data_[address & 0x1FFFFFFFu] = value;
+#else
         const std::uint32_t offset = ram_offset_of_fast(address);
 #if defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
         if (offset <= ram_limit8_) {
@@ -108,8 +136,18 @@ public:
             return;
         }
         slow_store8(slow_, owner_, address, value);
+#endif
     }
     PSPRECOMP_CORPUS_FORCEINLINE void aot_store16(std::uint32_t address, std::uint16_t value) const {
+#if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+#if !defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
+        if (write_watch_enabled_) {
+            slow_store16(slow_, owner_, address, value);
+            return;
+        }
+#endif
+        write_le16(ram_data_ + (address & 0x1FFFFFFFu), value);
+#else
         const std::uint32_t offset = ram_offset_of_fast(address);
 #if defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
         if (offset <= ram_limit16_) {
@@ -120,8 +158,18 @@ public:
             return;
         }
         slow_store16(slow_, owner_, address, value);
+#endif
     }
     PSPRECOMP_CORPUS_FORCEINLINE void aot_store32(std::uint32_t address, std::uint32_t value) const {
+#if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+#if !defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
+        if (write_watch_enabled_) {
+            slow_store32(slow_, owner_, address, value);
+            return;
+        }
+#endif
+        write_le32(ram_data_ + (address & 0x1FFFFFFFu), value);
+#else
         const std::uint32_t offset = ram_offset_of_fast(address);
 #if defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
         if (offset <= ram_limit32_) {
@@ -132,6 +180,7 @@ public:
             return;
         }
         slow_store32(slow_, owner_, address, value);
+#endif
     }
 
     // Guest memory is little-endian, so on a little-endian host these are the

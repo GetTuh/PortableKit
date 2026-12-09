@@ -9,6 +9,16 @@
 #include <iostream>
 #include <limits>
 
+#if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+#if !defined(__linux__)
+#error "PSPRECOMP_AOT_MEMORY_WINDOW is implemented for Linux (and Android) only"
+#endif
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace psprecomp {
 
 // Declared in runtime.hpp/runtime.cpp.  guest_memory.cpp intentionally avoids
@@ -102,17 +112,75 @@ constexpr std::uint32_t kScratchpadSize = 16u * 1024u;
 }
 } // namespace
 
+#if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+namespace {
+// The window: every canonical address (cache bits masked), plus a guard so a
+// 4-byte access at its last byte faults instead of touching other memory.
+constexpr std::size_t kWindowBytes = 0x20000000u + 0x10000u;
+constexpr std::size_t kEdramFileBytes = GuestMemory::kVramSize + kScratchpadSize;
+}  // namespace
+#endif
+
 GuestMemory::GuestMemory(std::uint32_t size_bytes)
-    : vram_(kVramSize + kScratchpadSize, 0u), bytes_(size_bytes, 0u), write_watch_enabled_(std::getenv("PSPRECOMP_WATCH_WRITE") != nullptr) {
+    : write_watch_enabled_(std::getenv("PSPRECOMP_WATCH_WRITE") != nullptr) {
     if (size_bytes != 32u * 1024u * 1024u && size_bytes != 64u * 1024u * 1024u) {
         throw Error("PSP RAM size must be 32 MiB or 64 MiB");
     }
+#if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+    // The guest's address space as one host reservation, inaccessible except
+    // where the PSP has memory: RAM at 0x08000000; EDRAM at 0x04000000 and
+    // its three mirrors after it (one shared file mapped four times, so a run
+    // that crosses a mirror's end wraps as on the PSP); the scratchpad at
+    // 0x00010000. EDRAM and the scratchpad are mapped once more, side by
+    // side, as vram_, the layout the rest of this class expects.
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || kScratchpadSize % static_cast<std::size_t>(page) != 0u)
+        throw Error("the guest memory window needs pages of at most 16 KiB");
+    void *window = mmap(nullptr, kWindowBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (window == MAP_FAILED) throw Error("cannot reserve the guest memory window");
+    window_ = static_cast<std::uint8_t *>(window);
+    if (mprotect(window_ + kPhysicalBase, size_bytes, PROT_READ | PROT_WRITE) != 0)
+        throw Error("cannot map guest RAM into its window");
+    bytes_.borrow(window_ + kPhysicalBase, size_bytes);
+    const int file = static_cast<int>(syscall(SYS_memfd_create, "psp-edram", 1u /* MFD_CLOEXEC */));
+    if (file < 0 || ftruncate(file, static_cast<off_t>(kEdramFileBytes)) != 0) {
+        if (file >= 0) close(file);
+        throw Error("cannot create the guest EDRAM");
+    }
+    bool mapped = true;
+    void *view = mmap(nullptr, kEdramFileBytes, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+    mapped = view != MAP_FAILED;
+    for (std::uint32_t mirror = 0; mapped && mirror < kVramMirrorCount; ++mirror)
+        mapped = mmap(window_ + kVramPhysicalBase + mirror * kVramSize, kVramSize, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_FIXED, file, 0) != MAP_FAILED;
+    mapped = mapped && mmap(window_ + kScratchpadBase, kScratchpadSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                            file, static_cast<off_t>(kVramSize)) != MAP_FAILED;
+    close(file);
+    if (!mapped) {
+        if (view != MAP_FAILED) munmap(view, kEdramFileBytes);
+        munmap(window_, kWindowBytes);
+        window_ = nullptr;
+        throw Error("cannot map guest EDRAM into its window");
+    }
+    vram_view_ = static_cast<std::uint8_t *>(view);
+    vram_.borrow(vram_view_, kEdramFileBytes);
+#else
+    vram_.own(kVramSize + kScratchpadSize);
+    bytes_.own(size_bytes);
+#endif
     // Bind the inline AOT fast paths to main RAM.  bytes_ is never resized
     // afterwards, and the instance is non-copyable, so this stays valid.
     ram_data_ = bytes_.data();
     ram_limit8_ = size_bytes - 1u;
     ram_limit16_ = size_bytes - 2u;
     ram_limit32_ = size_bytes - 4u;
+}
+
+GuestMemory::~GuestMemory() {
+#if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+    if (vram_view_ != nullptr) munmap(vram_view_, kEdramFileBytes);
+    if (window_ != nullptr) munmap(window_, kWindowBytes);
+#endif
 }
 
 std::uint32_t GuestMemory::size() const noexcept { return static_cast<std::uint32_t>(bytes_.size()); }
@@ -151,10 +219,10 @@ GuestMemory::ResolvedAddress GuestMemory::resolve(std::uint32_t address, std::si
     return {Region::Ram, static_cast<std::size_t>(c - kPhysicalBase)};
 }
 
-const std::vector<std::uint8_t> &GuestMemory::region_bytes(Region region) const noexcept {
+const HostBytes &GuestMemory::region_bytes(Region region) const noexcept {
     return region == Region::Vram ? vram_ : bytes_;
 }
-std::vector<std::uint8_t> &GuestMemory::region_bytes(Region region) noexcept {
+HostBytes &GuestMemory::region_bytes(Region region) noexcept {
     return region == Region::Vram ? vram_ : bytes_;
 }
 
@@ -215,7 +283,7 @@ std::uint16_t GuestMemory::aot_load16_slow(std::uint32_t address) const {
 
 std::uint32_t GuestMemory::aot_load32_slow(std::uint32_t address) const {
     const std::uint32_t c = canonical(address);
-    const std::vector<std::uint8_t> *data = nullptr;
+    const HostBytes *data = nullptr;
     std::size_t offset = 0u;
     if (is_vram_window(c)) {
         trace_vram_read(c);
@@ -258,7 +326,7 @@ void GuestMemory::aot_store8_slow(std::uint32_t address, std::uint8_t value) {
 void GuestMemory::aot_store16_slow(std::uint32_t address, std::uint16_t value) {
     if (write_watch_enabled_) { store16(address, value); return; }
     const std::uint32_t c = canonical(address);
-    std::vector<std::uint8_t> *data = nullptr;
+    HostBytes *data = nullptr;
     std::size_t offset = 0u;
     if (is_vram_window(c)) { data = &vram_; offset = vram_offset(c); }
     else if (c >= kPhysicalBase) { data = &bytes_; offset = static_cast<std::size_t>(c - kPhysicalBase); }
@@ -272,7 +340,7 @@ void GuestMemory::aot_store16_slow(std::uint32_t address, std::uint16_t value) {
 void GuestMemory::aot_store32_slow(std::uint32_t address, std::uint32_t value) {
     if (write_watch_enabled_) { store32(address, value); return; }
     const std::uint32_t c = canonical(address);
-    std::vector<std::uint8_t> *data = nullptr;
+    HostBytes *data = nullptr;
     std::size_t offset = 0u;
     if (is_vram_window(c)) { data = &vram_; offset = vram_offset(c); }
     else if (c >= kPhysicalBase) { data = &bytes_; offset = static_cast<std::size_t>(c - kPhysicalBase); }
@@ -499,8 +567,8 @@ std::string GuestMemory::read_c_string(std::uint32_t address, std::size_t max_le
     }
     throw Error("Unterminated guest string at " + hex32(address));
 }
-const std::vector<std::uint8_t> &GuestMemory::bytes() const noexcept { return bytes_; }
-const std::vector<std::uint8_t> &GuestMemory::vram_bytes() const noexcept { return vram_; }
+std::span<const std::uint8_t> GuestMemory::bytes() const noexcept { return {bytes_.data(), bytes_.size()}; }
+std::span<const std::uint8_t> GuestMemory::vram_bytes() const noexcept { return {vram_.data(), vram_.size()}; }
 
 // The slow paths of AotFastView, reached from generated code through a table
 // so that the corpus references no symbol of the runtime.

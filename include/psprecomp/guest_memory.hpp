@@ -22,6 +22,34 @@ namespace psprecomp {
 #define PSPRECOMP_MEMORY_FAST_PATH inline __attribute__((always_inline))
 #endif
 
+// A region's bytes: a vector it owns, or memory mapped elsewhere (the guest
+// memory window of PSPRECOMP_AOT_MEMORY_WINDOW). Never resized once set.
+class HostBytes {
+public:
+    void own(std::size_t size) {
+        owned_.assign(size, 0u);
+        data_ = owned_.data();
+        size_ = size;
+    }
+    void borrow(std::uint8_t *data, std::size_t size) noexcept {
+        owned_.clear();
+        data_ = data;
+        size_ = size;
+    }
+    [[nodiscard]] std::uint8_t *data() noexcept { return data_; }
+    [[nodiscard]] const std::uint8_t *data() const noexcept { return data_; }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] std::uint8_t *begin() noexcept { return data_; }
+    [[nodiscard]] const std::uint8_t *begin() const noexcept { return data_; }
+    std::uint8_t &operator[](std::size_t index) noexcept { return data_[index]; }
+    const std::uint8_t &operator[](std::size_t index) const noexcept { return data_[index]; }
+
+private:
+    std::vector<std::uint8_t> owned_;
+    std::uint8_t *data_{};
+    std::size_t size_{};
+};
+
 class GuestMemory {
 public:
     static constexpr std::uint32_t kVramPhysicalBase = 0x04000000u;
@@ -31,6 +59,7 @@ public:
     static constexpr std::uint32_t kPhysicalBase = 0x08000000u;
 
     explicit GuestMemory(std::uint32_t size_bytes = 32u * 1024u * 1024u);
+    ~GuestMemory();
 
     // The AOT fast paths below index cached region pointers, so an instance may
     // not be relocated after construction.  Runtime owns exactly one by value
@@ -61,8 +90,13 @@ public:
     using AotFastView = psprecomp::AotFastView;
 
     [[nodiscard]] PSPRECOMP_MEMORY_FAST_PATH AotFastView aot_fast_view() noexcept {
+#if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+        return AotFastView(this, &kAotSlowPaths, window_, ram_limit8_, ram_limit16_, ram_limit32_,
+                           write_watch_enabled_);
+#else
         return AotFastView(this, &kAotSlowPaths, ram_data_, ram_limit8_, ram_limit16_, ram_limit32_,
                            write_watch_enabled_);
+#endif
     }
 
     // Fast paths used only by statically generated AOT code. They retain
@@ -164,8 +198,8 @@ public:
     void zero(std::uint32_t address, std::size_t length);
 
     [[nodiscard]] std::string read_c_string(std::uint32_t address, std::size_t max_length = 256u) const;
-    [[nodiscard]] const std::vector<std::uint8_t> &bytes() const noexcept;
-    [[nodiscard]] const std::vector<std::uint8_t> &vram_bytes() const noexcept;
+    [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept;
+    [[nodiscard]] std::span<const std::uint8_t> vram_bytes() const noexcept;
 
 private:
     enum class Region { Vram, Ram };
@@ -177,8 +211,8 @@ private:
     [[nodiscard]] ResolvedAddress resolve(std::uint32_t address, std::size_t length) const;
     [[nodiscard]] bool is_vram_window(std::uint32_t canonical_address) const noexcept;
     [[nodiscard]] std::size_t vram_offset(std::uint32_t canonical_address) const noexcept;
-    [[nodiscard]] const std::vector<std::uint8_t> &region_bytes(Region region) const noexcept;
-    [[nodiscard]] std::vector<std::uint8_t> &region_bytes(Region region) noexcept;
+    [[nodiscard]] const HostBytes &region_bytes(Region region) const noexcept;
+    [[nodiscard]] HostBytes &region_bytes(Region region) noexcept;
 
     // Canonicalize and rebase in one step.  An address below kPhysicalBase --
     // EDRAM included -- wraps to a value far above any RAM size, so a single
@@ -225,8 +259,13 @@ private:
     void aot_store16_slow(std::uint32_t address, std::uint16_t value);
     void aot_store32_slow(std::uint32_t address, std::uint32_t value);
 
-    std::vector<std::uint8_t> vram_;
-    std::vector<std::uint8_t> bytes_;
+    HostBytes vram_;
+    HostBytes bytes_;
+    // PSPRECOMP_AOT_MEMORY_WINDOW: the window the generated code addresses
+    // (0x20000000 bytes and a guard), and the second mapping of EDRAM and the
+    // scratchpad that vram_ borrows.
+    std::uint8_t *window_{};
+    std::uint8_t *vram_view_{};
     // Cached view of bytes_ for the inline fast paths.  Neither region is ever
     // resized after construction, so these stay valid for the object's life.
     //
