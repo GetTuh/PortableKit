@@ -116,7 +116,10 @@ public:
 private:
     void advance_source(const psprecomp::GuestMemory &memory, SasVoice &voice);
     void decode_block(const psprecomp::GuestMemory &memory, SasVoice &voice);
-    void step_envelope(SasVoice &voice);
+    void step_envelope(SasVoice &voice, bool envelopes_off);
+    // One voice's `frames` samples added into `mix`: render's inner loop.
+    void mix_voice(const psprecomp::GuestMemory &memory, SasVoice &voice, std::int32_t *mix, std::size_t frames,
+                   bool clamp_each, bool envelopes_off);
     void step_explicit_envelope(SasVoice &voice);
     void make_envelope_explicit(SasVoice &voice);
 

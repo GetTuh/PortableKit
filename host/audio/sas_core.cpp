@@ -408,13 +408,15 @@ void SasCore::advance_source(const psprecomp::GuestMemory &memory, SasVoice &voi
     voice.current = voice.decoded[static_cast<std::size_t>(voice.index++)];
 }
 
-// One sample of the explicit envelope: the current stage's curve moved by its
-// rate, then the stage's end test.
-void SasCore::step_explicit_envelope(SasVoice &voice) {
-    const auto stage_index = static_cast<std::size_t>(voice.stage) - 1u;  // Attack is 1
-    const std::int64_t rate = voice.rates[stage_index];
-    std::int64_t &h = voice.height;
-    switch (static_cast<SasCurve>(voice.curves[stage_index])) {
+namespace {
+
+// One sample of the explicit envelope: the current stage's curve, given by
+// its rate and curve, moved, then the stage's end test. Returns the level the
+// height gives.
+[[nodiscard]] inline std::int32_t explicit_envelope_step(std::int64_t rate, std::uint8_t curve,
+                                                         std::int64_t sustain_level, std::int64_t &h,
+                                                         EnvelopeStage &stage, bool &playing) noexcept {
+    switch (static_cast<SasCurve>(curve)) {
     case SasCurve::LinearIncrease: h += rate; break;
     case SasCurve::LinearDecrease: h -= rate; break;
     case SasCurve::LinearBent: h += h <= kEnvelopeHeightMax * 3 / 4 ? rate : rate / 4; break;
@@ -435,45 +437,53 @@ void SasCore::step_explicit_envelope(SasVoice &voice) {
     }
     case SasCurve::Direct: h = rate; break;
     }
-    switch (voice.stage) {
+    switch (stage) {
     case EnvelopeStage::Attack:
         if (h >= kEnvelopeHeightMax || h < 0) {
             h = std::min(h, kEnvelopeHeightMax);
-            voice.stage = EnvelopeStage::Decay;
+            stage = EnvelopeStage::Decay;
         }
         break;
     case EnvelopeStage::Decay:
-        if (h < voice.sustain_level) voice.stage = EnvelopeStage::Sustain;
+        if (h < sustain_level) stage = EnvelopeStage::Sustain;
         break;
     case EnvelopeStage::Sustain:
         if (h <= 0) {
             h = 0;
-            voice.stage = EnvelopeStage::Release;
+            stage = EnvelopeStage::Release;
         }
         h = std::min(h, kEnvelopeHeightMax);
         break;
     case EnvelopeStage::Release:
         if (h <= 0) {
             h = 0;
-            voice.stage = EnvelopeStage::Off;
-            voice.playing = false;
+            stage = EnvelopeStage::Off;
+            playing = false;
         }
         break;
     case EnvelopeStage::Off:
         break;
     }
-    voice.envelope = static_cast<std::int32_t>(std::clamp<std::int64_t>(h >> 15, 0, kEnvelopeMax));
+    return static_cast<std::int32_t>(std::clamp<std::int64_t>(h >> 15, 0, kEnvelopeMax));
 }
 
-void SasCore::step_envelope(SasVoice &voice) {
+} // namespace
+
+void SasCore::step_explicit_envelope(SasVoice &voice) {
+    const auto stage_index = static_cast<std::size_t>(voice.stage) - 1u;  // Attack is 1
+    voice.envelope = explicit_envelope_step(voice.rates[stage_index], voice.curves[stage_index], voice.sustain_level,
+                                            voice.height, voice.stage, voice.playing);
+}
+
+void SasCore::step_envelope(SasVoice &voice, bool envelopes_off) {
     if (voice.stage == EnvelopeStage::Off) return;
-    if (voice.explicit_envelope && !envelopes_disabled()) {
+    if (voice.explicit_envelope && !envelopes_off) {
         step_explicit_envelope(voice);
         return;
     }
     // Without an ADSR the guest drives the level with SetVolume alone, so the
     // envelope stays wide open.
-    if (!voice.have_adsr || envelopes_disabled()) return;
+    if (!voice.have_adsr || envelopes_off) return;
     if (--voice.envelope_counter > 0) return;
 
     const std::uint32_t adsr1 = voice.adsr1;
@@ -530,6 +540,119 @@ void SasCore::step_envelope(SasVoice &voice) {
     }
 }
 
+// One voice's samples added into the mix. A sampled voice whose envelope is
+// explicit or held (most of them) takes a loop that keeps its state in local
+// variables, which stay in registers: the stores into the mix could otherwise
+// overwrite the voice as far as the compiler knows, and it would read the
+// voice back from memory every sample. It leaves that loop only to decode the
+// next block of 28 samples. Noise, PCM and packed-ADSR voices, and clamping
+// after each voice, take the plain loop.
+void SasCore::mix_voice(const psprecomp::GuestMemory &memory, SasVoice &voice, std::int32_t *mix, std::size_t frames,
+                        bool clamp_each, bool envelopes_off) {
+    const bool explicit_steps = voice.explicit_envelope && !envelopes_off;
+    if (!voice.noise && !voice.pcm && !clamp_each && (explicit_steps || !voice.have_adsr || envelopes_off)) {
+        std::uint32_t phase = voice.phase;
+        const std::uint32_t pitch = voice.pitch;
+        std::int32_t previous = voice.previous;
+        std::int32_t current = voice.current;
+        std::int32_t index = voice.index;
+        std::int64_t height = voice.height;
+        EnvelopeStage stage = voice.stage;
+        std::int32_t envelope = voice.envelope;
+        bool playing = voice.playing;
+        bool ended = voice.source_ended;
+        const std::int32_t left = voice.left;
+        const std::int32_t right = voice.right;
+        const std::int64_t sustain_level = voice.sustain_level;
+        std::int64_t rate = 0;
+        std::uint8_t curve = 0;
+        const auto stage_changed = [&] {
+            if (stage == EnvelopeStage::Off) return;
+            const auto stage_index = static_cast<std::size_t>(stage) - 1u;  // Attack is 1
+            rate = voice.rates[stage_index];
+            curve = voice.curves[stage_index];
+        };
+        stage_changed();
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            const std::int32_t sample = previous + (((current - previous) * static_cast<std::int32_t>(phase)) >> 12);
+            if (explicit_steps && stage != EnvelopeStage::Off) {
+                const EnvelopeStage before = stage;
+                envelope = explicit_envelope_step(rate, curve, sustain_level, height, stage, playing);
+                if (stage != before) stage_changed();
+            }
+            const std::int32_t scaled = (sample * envelope) >> 15;
+            mix[frame * 2u] += (scaled * left) >> 12;
+            mix[frame * 2u + 1u] += (scaled * right) >> 12;
+            phase += pitch;
+            while (phase >= kPitchUnity) {
+                phase -= kPitchUnity;
+                // advance_source, for a sampled voice.
+                previous = current;
+                if (index >= 28) {
+                    voice.index = index;
+                    decode_block(memory, voice);
+                    index = voice.index;
+                    ended = voice.source_ended;
+                    if (ended) {
+                        current = 0;
+                        continue;
+                    }
+                }
+                current = voice.decoded[static_cast<std::size_t>(index++)];
+            }
+            if (ended) {
+                playing = false;
+                stage = EnvelopeStage::Off;
+                envelope = 0;
+                break;
+            }
+            if (!playing) break;
+        }
+        voice.phase = phase;
+        voice.previous = static_cast<std::int16_t>(previous);
+        voice.current = static_cast<std::int16_t>(current);
+        voice.index = index;
+        voice.height = height;
+        voice.stage = stage;
+        voice.envelope = envelope;
+        voice.playing = playing;
+        return;
+    }
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        std::int32_t sample = 0;
+        if (voice.noise) {
+            sample = noise_sample(voice);
+        } else {
+            const std::int32_t span = voice.current - voice.previous;
+            sample = voice.previous + ((span * static_cast<std::int32_t>(voice.phase)) >> 12);
+        }
+        step_envelope(voice, envelopes_off);
+        const std::int32_t scaled = (sample * voice.envelope) >> 15;
+        const std::size_t slot = frame * 2u;
+        mix[slot] += (scaled * voice.left) >> 12;
+        mix[slot + 1u] += (scaled * voice.right) >> 12;
+        if (clamp_each) {
+            mix[slot] = clamp16(mix[slot]);
+            mix[slot + 1u] = clamp16(mix[slot + 1u]);
+        }
+
+        if (!voice.noise) {
+            voice.phase += voice.pitch;
+            while (voice.phase >= kPitchUnity) {
+                voice.phase -= kPitchUnity;
+                advance_source(memory, voice);
+            }
+            if (voice.source_ended) {
+                voice.playing = false;
+                voice.stage = EnvelopeStage::Off;
+                voice.envelope = 0;
+                break;
+            }
+        }
+        if (!voice.playing) break;
+    }
+}
+
 void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output, std::size_t frames) {
     // The voices add up at full precision and the sum is clamped once, at the
     // end. Clamping after each voice made the result depend on the order of
@@ -537,6 +660,10 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
     // of the opposite sign that would have brought the sum back in range.
     // <prefix>_SAS_CLAMP_EACH clamps after every voice, as before.
     static const bool clamp_each = portablekit::env("SAS_CLAMP_EACH") != nullptr;
+    // <prefix>_SAS_PLAIN_MIX=1 mixes with the loop below instead of mix_voice:
+    // the same sums, slower.
+    static const bool plain_mix = portablekit::env("SAS_PLAIN_MIX") != nullptr;
+    const bool envelopes_off = envelopes_disabled();
     mix_.assign(frames * 2u, 0);
     // Sampled before mixing: a short voice can finish inside this very block.
     if (tracing())
@@ -554,6 +681,10 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
             advance_source(memory, voice);
         }
 
+        if (!plain_mix) {
+            mix_voice(memory, voice, mix_.data(), frames, clamp_each, envelopes_off);
+            continue;
+        }
         for (std::size_t frame = 0; frame < frames; ++frame) {
             std::int32_t sample = 0;
             if (voice.noise) {
@@ -562,7 +693,7 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
                 const std::int32_t span = voice.current - voice.previous;
                 sample = voice.previous + ((span * static_cast<std::int32_t>(voice.phase)) >> 12);
             }
-            step_envelope(voice);
+            step_envelope(voice, envelopes_off);
             const std::int32_t scaled = (sample * voice.envelope) >> 15;
             const std::size_t slot = frame * 2u;
             mix_[slot] += (scaled * voice.left) >> 12;
