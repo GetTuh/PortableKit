@@ -85,6 +85,10 @@ void note_disc_read();
 void note_buttons(bool held);
 // Re-evaluates at a vblank and tells the kernel whether it may run ahead.
 void update();
+// A flip, for the opening screens (GameProfile::intro_fast_forward_flips).
+void note_flip();
+// Whether the opening screens run fast now; any thread.
+[[nodiscard]] bool intro_active();
 // Whether emulated time runs ahead of real time at the moment.
 [[nodiscard]] bool active();
 

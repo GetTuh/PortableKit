@@ -9679,7 +9679,12 @@ bool VulkanRenderer::present_frame(std::uint32_t display_address,
         // A load running fast: the flip is drawn, and shown only when the
         // window has not had a picture for a while, so the display's refresh
         // never holds the load back.
-        if (now - impl.fast_forward_shown < kFastForwardPresentInterval) {
+        // <prefix>_FAST_FORWARD_PRESENT_MS: the interval instead (0 shows every flip).
+        static const std::chrono::milliseconds interval = [] {
+            const char *text = portablekit::env("FAST_FORWARD_PRESENT_MS");
+            return text != nullptr ? std::chrono::milliseconds(std::atoi(text)) : kFastForwardPresentInterval;
+        }();
+        if (now - impl.fast_forward_shown < interval) {
             impl.ui_draw_data = nullptr;
             impl.submit_frame();
             ++impl.frames;

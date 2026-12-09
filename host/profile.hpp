@@ -333,6 +333,12 @@ struct GameProfile {
     // player watches: false keeps real time now. Called at every vblank on
     // the emulation thread. Null: the framework's own guards decide alone.
     bool (*fast_loading_allowed)() = nullptr;
+    // The opening screens (publisher and studio logos) that no button skips,
+    // counted in flips: emulated time runs ahead for the game's first this
+    // many flips, as in a fast load, with their sound dropped and few of their
+    // frames shown. A button pressed ends it. Count by flips when the game
+    // times them by frames. 0: none. <prefix>_NO_INTRO_SKIP=1 turns it off.
+    std::uint32_t intro_fast_forward_flips = 0;
 
     // --- The console's settings the game reads ----------------------------
     // What sceUtilityGetSystemParamInt and sceImposeGetLanguageMode report: the

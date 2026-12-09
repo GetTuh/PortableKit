@@ -376,6 +376,13 @@ void decide_frame_skip(gpu::VulkanRenderer &renderer, std::chrono::steady_clock:
     const std::uint64_t virtual_us = kernel().now_us();
     const bool was_skipped = f.skipping;
     f.skipping = false;
+    // The opening screens running fast: the GPU, not the game, would hold
+    // them back, so seven frames in eight are not drawn.
+    if (fast_loading::intro_active()) {
+        static std::uint32_t intro_flips = 0u;
+        f.skipping = ++intro_flips % 8u != 0u;
+        return;
+    }
     if (!renderer.can_skip_frames()) {
         f = FrameSkip{};
         return;
@@ -471,6 +478,7 @@ std::uint64_t frame_start_us(std::uint64_t latest_vblank_us) {
 
 void present_frame(Runtime &rt) {
     load_trace::note_flip();
+    fast_loading::note_flip();
     // Overlays are swapped between frames; re-check before drawing the next one.
     revalidate_overlays(rt);
 #if defined(PORTABLEKIT_HAS_RENDERER)
