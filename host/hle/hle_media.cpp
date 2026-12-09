@@ -167,15 +167,17 @@ MediaState &media() {
 
 // <prefix>_PARALLEL_LISTS=1: display lists run on a thread of their own, as a
 // PSP's GE runs beside its CPU, while the game's thread goes on with its next
-// frame. A game that waits for each list right after enqueueing it
-// (sceGeListSync) is told at once that it is done. The worker finishes a list
+// frame. sceGeListSync and sceGeDrawSync wait for the worker as they wait for
+// a PSP's GE, so the list runs beside whatever the game does between
+// enqueueing it and waiting for it, which a game written for the PSP already
+// keeps clear of what the list reads. <prefix>_PARALLEL_LISTS_SYNC=0 has them
+// answer "done" at once instead: more overlap, but the game then rewrites
+// vertices a list has yet to read (black triangles). The worker finishes a list
 // before the next one starts and before anything else on the game's thread
 // touches the GE's state or the renderer (join_lists()); the flip's present
 // follows the list on the worker, in order. Only while the render thread
 // records (VulkanRenderer::render_thread_active()): that is what lets two
-// threads hand the renderer work in turn. A list is read while the game may
-// already write its next frame; a game that double-buffers its lists and
-// vertices is not affected, one that does not shows it as broken geometry.
+// threads hand the renderer work in turn.
 struct ListWorker {
     std::mutex mutex;
     std::condition_variable wake;
@@ -204,6 +206,15 @@ bool parallel_lists_wanted() {
             std::cout << "[ge] display lists run beside the game (" << portablekit::env_name("PARALLEL_LISTS")
                       << "=0 turns it off)" << std::endl;
         return wanted;
+    }();
+    return on;
+}
+
+// Whether sceGeListSync and sceGeDrawSync wait for the worker (the default).
+bool parallel_lists_sync() {
+    static const bool on = [] {
+        const char *text = portablekit::env("PARALLEL_LISTS_SYNC");
+        return text == nullptr || *text != '0';
     }();
     return on;
 }
@@ -1175,8 +1186,8 @@ void register_ge(HleRegistrar &hle) {
         // One list at a time on the worker: the previous one is done first.
         join_lists();
         const bool parallel = parallel_lists_active();
-        // Lists finished on the worker are forgotten here rather than at
-        // sceGeDrawSync, which no longer waits for them.
+        // Lists finished on the worker are forgotten here too: a game may
+        // never call sceGeDrawSync while they run beside it.
         if (parallel) std::erase_if(media().ge_lists, [](const auto &item) { return item.second.done; });
         if (list_hazards::enabled() && !parallel) list_hazards::check();
         const std::uint32_t id = media().next_ge_list++;
@@ -1222,12 +1233,20 @@ void register_ge(HleRegistrar &hle) {
     hle.add("sceGe_user", "sceGeListSync", [](Runtime &, AllegrexContext &ctx) {
         trace_ge_call(arg(ctx, 1) == 0u ? "listsync wait" : "listsync peek", arg(ctx, 0),
                       std::chrono::steady_clock::now());
-        // With the lists beside the game, every list counts as completed: the
-        // worker finishes it before anything could tell.
         if (parallel_lists_active()) {
-            deliver_list_interrupts();
-            kernel().finish(ctx, 0u);
-            return;
+            if (!parallel_lists_sync()) {
+                // Every list counts as completed at once.
+                deliver_list_interrupts();
+                kernel().finish(ctx, 0u);
+                return;
+            }
+            // A peek while the worker runs a list: that one, the latest, is
+            // drawing; any earlier one is done.
+            if (arg(ctx, 1) != 0u && !lists_idle()) {
+                deliver_list_interrupts();
+                kernel().finish(ctx, arg(ctx, 0) + 1u == media().next_ge_list ? 2u : 0u);
+                return;
+            }
         }
         join_lists();
         auto found = media().ge_lists.find(arg(ctx, 0));
@@ -1238,9 +1257,16 @@ void register_ge(HleRegistrar &hle) {
     hle.add("sceGe_user", "sceGeDrawSync", [](Runtime &, AllegrexContext &ctx) {
         trace_ge_call(arg(ctx, 0) == 0u ? "drawsync wait" : "drawsync peek", 0u, std::chrono::steady_clock::now());
         if (parallel_lists_active()) {
-            deliver_list_interrupts();
-            kernel().finish(ctx, 0u);
-            return;
+            if (!parallel_lists_sync()) {
+                deliver_list_interrupts();
+                kernel().finish(ctx, 0u);
+                return;
+            }
+            if (arg(ctx, 0) != 0u && !lists_idle()) {
+                deliver_list_interrupts();
+                kernel().finish(ctx, 2u);
+                return;
+            }
         }
         join_lists();
         std::erase_if(media().ge_lists, [](const auto &item) { return item.second.done; });
