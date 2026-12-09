@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <bit>
 #include <array>
@@ -931,6 +932,29 @@ struct VulkanRenderer::Impl {
     }
     // After the fence of the frame that wrote them: adds that frame's GPU time.
     void collect_gpu_time(std::uint32_t from);
+    // <prefix>_TRACE_GPU_PASSES: a GPU timestamp before every render pass
+    // begins and after it ends, and every 60th frame a [gpu-pass] report of
+    // where its GPU time went: each pass's length and the gap before it (the
+    // copies between passes, and the GPU standing idle).
+    static constexpr std::uint32_t kPassTimerQueries = 128u;
+    VkQueryPool pass_timer{};
+    struct PassTimes {
+        std::vector<std::string> labels;  // one a query
+        std::uint64_t frame{};
+    };
+    std::array<PassTimes, 2u> pass_times;  // one a frame slot (kMaxSlots, declared below)
+    [[nodiscard]] static bool gpu_passes_traced() {
+        static const bool traced = portablekit::env("TRACE_GPU_PASSES") != nullptr;
+        return traced;
+    }
+    void pass_timestamp(VkPipelineStageFlagBits stage, std::string label) {
+        PassTimes &times = pass_times[slot];
+        if (pass_timer == VK_NULL_HANDLE || times.labels.size() >= kPassTimerQueries) return;
+        vkCmdWriteTimestamp(command_buffer, stage, pass_timer,
+                            slot * kPassTimerQueries + static_cast<std::uint32_t>(times.labels.size()));
+        times.labels.push_back(std::move(label));
+    }
+    void report_pass_times(std::uint32_t from);
     // Signalled by the presentation engine for each swapchain image a frame
     // or a present between flips acquires, one per command buffer that
     // presents (see acquire_semaphore()); and signalled by a submission for
@@ -982,6 +1006,7 @@ struct VulkanRenderer::Impl {
         std::_Exit(3);
     }
     void wait_fence(VkFence fence, const char *where) {
+        fence_submitted(fence);
         const VkResult result = vkWaitForFences(device, 1u, &fence, VK_TRUE, UINT64_MAX);
         if (result == VK_ERROR_DEVICE_LOST) device_lost(where);
     }
@@ -1419,6 +1444,7 @@ struct VulkanRenderer::Impl {
     // reads back from it, belongs to its slot until the slot's fence says the
     // frame has finished.
     static constexpr std::uint32_t kMaxSlots = 2u;
+    static_assert(kMaxSlots == 2u, "pass_times has one entry a frame slot");
     struct FrameSlot {
         VkCommandBuffer commands{};
         VkFence fence{};
@@ -1437,6 +1463,9 @@ struct VulkanRenderer::Impl {
         // A frame the game wrote itself (upload_frame()).
         Staging movie{};
         std::uint32_t gpu_timer_pending{};  // queries the frame wrote, read after its fence
+        // The submit thread's job that submits this slot's fence, once handed
+        // over: the fence is not waited on or read before that job has run.
+        std::uint64_t submit_ticket{};
         std::uint32_t region{kNoRegion};    // of the vertex and index buffers
         // <prefix>_CHECK_GPU_DECODE: the draws the frame checks and the host's
         // own decode of their vertices.
@@ -2459,6 +2488,54 @@ struct VulkanRenderer::Impl {
         bool busy{};     // the thread runs jobs it has taken
         bool stop{};
     } render;
+    // The frame's submit and present on a thread of their own
+    // (<prefix>_SUBMIT_THREAD=1). A driver that resolves its synchronisation on
+    // the CPU (PowerVR's, with software sync) blocks in vkQueueSubmit while the
+    // GPU works through the frame: about 20 ms of a 40 ms frame on a TrimUI
+    // Smart Pro. On this thread that wait overlaps the recording of the next
+    // frame instead of delaying it. Only the main frame's submit and present
+    // go there, in order; anything else that uses the queue, or waits for the
+    // device, first waits for it to finish what it was handed
+    // (drain_submits()), so the queue is never used from two threads at once.
+    // The swapchain is used by both threads (acquire here, present there):
+    // swapchain_mutex keeps them apart, as Vulkan requires.
+    struct SubmitThread {
+        std::thread thread;
+        std::mutex mutex;
+        std::condition_variable wake;  // work, or stop
+        std::condition_variable idle;  // nothing left to do
+        std::deque<std::function<void()>> jobs;
+        std::uint64_t handed{};  // jobs handed over so far
+        std::uint64_t done{};    // of them, run
+        bool busy{};
+        bool stop{};
+    } submitter;
+    std::mutex swapchain_mutex;
+    // Where the submit thread lost the device, reported by the render thread.
+    std::atomic<const char *> submit_lost{};
+    [[nodiscard]] static bool submit_thread_wanted() {
+        static const bool wanted = [] {
+            const char *text = portablekit::env("SUBMIT_THREAD");
+            return text != nullptr && *text != '\0' && *text != '0';
+        }();
+        return wanted;
+    }
+    std::uint64_t submit_later(std::function<void()> job);
+    void drain_submits();
+    // Waits until the submit thread has run job `ticket`.
+    void wait_submitted(std::uint64_t ticket);
+    // A frame slot's fence, before it is waited on or read: its submit has
+    // been made.
+    void fence_submitted(VkFence fence) {
+        if (!submitter.thread.joinable()) return;
+        for (const FrameSlot &frame : slots)
+            if (frame.fence == fence) wait_submitted(frame.submit_ticket);
+    }
+    void stop_submit_thread();
+    void device_wait_idle() {
+        drain_submits();
+        vkDeviceWaitIdle(device);
+    }
     // Jobs the game's thread has not handed over yet: a batch at a time, so
     // the thread is woken a few times a frame rather than at every draw.
     std::vector<std::unique_ptr<RenderJob>> pending_jobs;
@@ -2647,6 +2724,73 @@ void VulkanRenderer::Impl::render_main() {
     }
 }
 
+std::uint64_t VulkanRenderer::Impl::submit_later(std::function<void()> job) {
+    if (const char *where = submit_lost.load()) device_lost(where);
+    std::unique_lock lock(submitter.mutex);
+    if (!submitter.thread.joinable()) {
+        submitter.stop = false;
+        submitter.thread = std::thread([this] {
+            perf::mark_render_thread();
+            std::unique_lock held(submitter.mutex);
+            for (;;) {
+                submitter.wake.wait(held, [this] { return submitter.stop || !submitter.jobs.empty(); });
+                if (submitter.jobs.empty()) break;  // stopping, with nothing left
+                std::function<void()> next = std::move(submitter.jobs.front());
+                submitter.jobs.pop_front();
+                submitter.busy = true;
+                held.unlock();
+                next();
+                held.lock();
+                submitter.busy = false;
+                ++submitter.done;
+                submitter.idle.notify_all();
+            }
+        });
+        std::cout << "[render] frames are submitted on a thread of their own" << std::endl;
+    }
+    submitter.jobs.push_back(std::move(job));
+    const std::uint64_t ticket = ++submitter.handed;
+    lock.unlock();
+    submitter.wake.notify_one();
+    return ticket;
+}
+
+void VulkanRenderer::Impl::wait_submitted(std::uint64_t ticket) {
+    if (!submitter.thread.joinable()) return;
+    {
+        std::unique_lock lock(submitter.mutex);
+        if (submitter.done < ticket) {
+            const perf::Clock::time_point start = perf::Clock::now();
+            submitter.idle.wait(lock, [this, ticket] { return submitter.done >= ticket; });
+            perf::add_wait_time(perf::Clock::now() - start, perf::Stall::Submit);
+        }
+    }
+    if (const char *where = submit_lost.load()) device_lost(where);
+}
+
+void VulkanRenderer::Impl::drain_submits() {
+    if (!submitter.thread.joinable()) return;
+    {
+        std::unique_lock lock(submitter.mutex);
+        if (!submitter.jobs.empty() || submitter.busy) {
+            const perf::Clock::time_point start = perf::Clock::now();
+            submitter.idle.wait(lock, [this] { return submitter.jobs.empty() && !submitter.busy; });
+            perf::add_wait_time(perf::Clock::now() - start, perf::Stall::Submit);
+        }
+    }
+    if (const char *where = submit_lost.load()) device_lost(where);
+}
+
+void VulkanRenderer::Impl::stop_submit_thread() {
+    if (!submitter.thread.joinable()) return;
+    {
+        const std::lock_guard lock(submitter.mutex);
+        submitter.stop = true;
+    }
+    submitter.wake.notify_one();
+    submitter.thread.join();
+}
+
 void VulkanRenderer::Impl::enqueue(std::unique_ptr<RenderJob> job) {
     pending_jobs.push_back(std::move(job));
     if (pending_jobs.size() >= 24u) flush_jobs();
@@ -2768,6 +2912,34 @@ void VulkanRenderer::Impl::collect_gpu_time(std::uint32_t from) {
         any = true;
     }
     if (any) perf::add_gpu_time(static_cast<double>(ticks) * gpu_timer_ns_per_tick / 1.0e6);
+}
+
+void VulkanRenderer::Impl::report_pass_times(std::uint32_t from) {
+    PassTimes &times = pass_times[from];
+    const auto count = static_cast<std::uint32_t>(times.labels.size());
+    if (pass_timer == VK_NULL_HANDLE || count < 2u || times.frame % 60u != 0u) return;
+    std::array<std::uint64_t, 2u * kPassTimerQueries> results{};
+    const VkResult read = vkGetQueryPoolResults(device, pass_timer, from * kPassTimerQueries, count,
+                                                static_cast<std::size_t>(count) * 2u * sizeof(std::uint64_t),
+                                                results.data(), 2u * sizeof(std::uint64_t),
+                                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (read != VK_SUCCESS && read != VK_NOT_READY) return;
+    const auto ms = [&](std::uint32_t a, std::uint32_t b) {
+        return static_cast<double>((results[b * 2u] - results[a * 2u]) & gpu_timer_mask) * gpu_timer_ns_per_tick /
+               1.0e6;
+    };
+    double in_passes = 0.0;
+    std::printf("[gpu-pass] frame %llu\n", static_cast<unsigned long long>(times.frame));
+    // Queries: frame begins, then a begin and an end for each pass.
+    for (std::uint32_t q = 1u; q + 1u < count; q += 2u) {
+        if (results[q * 2u + 1u] == 0u || results[(q + 1u) * 2u + 1u] == 0u) continue;
+        const double length = ms(q, q + 1u);
+        in_passes += length;
+        std::printf("[gpu-pass]   at %6.2f ms, gap %5.2f, %5.2f ms  %s, ended: %s\n", ms(0u, q),
+                    ms(q - 1u, q), length, times.labels[q].c_str(), times.labels[q + 1u].c_str());
+    }
+    std::printf("[gpu-pass]   in passes %.2f ms of %.2f\n", in_passes, ms(0u, count - 1u));
+    std::fflush(stdout);
 }
 
 VulkanRenderer::VulkanRenderer() : impl_(std::make_unique<Impl>()), draw_pool_(std::make_unique<DrawPool>()) {}
@@ -3638,7 +3810,7 @@ void VulkanRenderer::Impl::destroy_swapchain_views() {
 #if defined(__ANDROID__)
 void VulkanRenderer::Impl::reset_surface() {
     surface_returned = false;
-    vkDeviceWaitIdle(device);
+    device_wait_idle();
     destroy_swapchain_views();
     if (swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(device, swapchain, nullptr);
     swapchain = VK_NULL_HANDLE;
@@ -3663,7 +3835,7 @@ void VulkanRenderer::Impl::recreate_swapchain() {
     int height = 0;
     SDL_GetWindowSizeInPixels(window, &width, &height);
     if (width <= 0 || height <= 0) return;
-    vkDeviceWaitIdle(device);
+    device_wait_idle();
     destroy_swapchain_views();
     const std::uint32_t previous_min_images = swapchain_min_images;
     std::string error;
@@ -4237,7 +4409,7 @@ bool VulkanRenderer::Impl::ensure_fxaa_images() {
     if (fxaa_framebuffer != VK_NULL_HANDLE) {
         // The internal resolution changed: frames in flight may still use the
         // old pair.
-        vkDeviceWaitIdle(device);
+        device_wait_idle();
         destroy_fxaa_images();
     }
     if (!create_fxaa_pipeline(error)) return fail();
@@ -4506,7 +4678,10 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
 #endif
     ) {
         const perf::Clock::time_point acquire_start = perf::Clock::now();
-        acquired = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquire, VK_NULL_HANDLE, &image_index);
+        {
+            const std::lock_guard swapchain_guard(swapchain_mutex);
+            acquired = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquire, VK_NULL_HANDLE, &image_index);
+        }
         perf::add_wait_time(perf::Clock::now() - acquire_start, perf::Stall::Acquire);
         if (acquired == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty = true;
         if (acquired == VK_SUBOPTIMAL_KHR) swapchain_check = true;
@@ -4574,7 +4749,10 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
                 vkCmdSetScissor(commands, 0u, 1u, &scissor);
                 vkCmdDraw(commands, 3u, 1u, 0u, 0u);
             }
-            if (draw_ui) ImGui_ImplVulkan_RenderDrawData(ui, commands);
+            if (draw_ui) {
+                drain_submits();  // it may upload its textures through the queue
+                ImGui_ImplVulkan_RenderDrawData(ui, commands);
+            }
             vkCmdEndRenderPass(commands);
         }
         if (!capture_path.empty() && (swapchain_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u) {
@@ -4622,6 +4800,50 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
         submit.signalSemaphoreCount = 1u;
         submit.pSignalSemaphores = &render_finished[image_index];
     }
+    if (main_frame && !capture && fence == slots[slot].fence && submit_thread_wanted()) {
+        const std::uint32_t count = submit.commandBufferCount;
+        const VkSemaphore finished = can_present ? render_finished[image_index] : VK_NULL_HANDLE;
+        const VkSwapchainKHR shown = swapchain;
+        slots[slot].submit_ticket = submit_later([this, batch, count, can_present, acquire, finished, shown, image_index,
+                                                  fence] {
+            const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            VkSubmitInfo work{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            work.commandBufferCount = count;
+            work.pCommandBuffers = batch.data();
+            if (can_present) {
+                work.waitSemaphoreCount = 1u;
+                work.pWaitSemaphores = &acquire;
+                work.pWaitDstStageMask = &stage;
+                work.signalSemaphoreCount = 1u;
+                work.pSignalSemaphores = &finished;
+            }
+            const perf::Clock::time_point submit_start = perf::Clock::now();
+            if (vkQueueSubmit(queue, 1u, &work, fence) == VK_ERROR_DEVICE_LOST) {
+                submit_lost = "a frame's submit";
+                return;
+            }
+            perf::add_wait_time(perf::Clock::now() - submit_start, perf::Stall::Submit);
+            if (!can_present) return;
+            VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+            present.waitSemaphoreCount = 1u;
+            present.pWaitSemaphores = &finished;
+            present.swapchainCount = 1u;
+            present.pSwapchains = &shown;
+            present.pImageIndices = &image_index;
+            const perf::Clock::time_point present_start = perf::Clock::now();
+            VkResult presented = VK_SUCCESS;
+            {
+                const std::lock_guard swapchain_guard(swapchain_mutex);
+                presented = vkQueuePresentKHR(queue, &present);
+            }
+            perf::add_wait_time(perf::Clock::now() - present_start, perf::Stall::Present);
+            if (presented == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty = true;
+            if (presented == VK_SUBOPTIMAL_KHR) swapchain_check = true;
+        });
+        if (main_frame) recording = false;
+        return;
+    }
+    drain_submits();
     // MoltenVK waits for the next drawable here rather than in the acquire.
     const perf::Clock::time_point submit_start = perf::Clock::now();
     if (vkQueueSubmit(queue, 1u, &submit, fence) == VK_ERROR_DEVICE_LOST) device_lost("a frame's submit");
@@ -4635,7 +4857,11 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
         present.pSwapchains = &swapchain;
         present.pImageIndices = &image_index;
         const perf::Clock::time_point present_start = perf::Clock::now();
-        const VkResult presented = vkQueuePresentKHR(queue, &present);
+        VkResult presented = VK_SUCCESS;
+        {
+            const std::lock_guard swapchain_guard(swapchain_mutex);
+            presented = vkQueuePresentKHR(queue, &present);
+        }
         perf::add_wait_time(perf::Clock::now() - present_start, perf::Stall::Present);
         if (presented == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty = true;
         if (presented == VK_SUBOPTIMAL_KHR) swapchain_check = true;
@@ -4700,6 +4926,7 @@ void VulkanRenderer::Impl::run_commands(const std::function<void(VkCommandBuffer
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1u;
     submit.pCommandBuffers = &commands;
+    drain_submits();
     vkQueueSubmit(queue, 1u, &submit, VK_NULL_HANDLE);
     vkQueueWaitIdle(queue);
     vkFreeCommandBuffers(device, command_pool, 1u, &commands);
@@ -4866,6 +5093,12 @@ void VulkanRenderer::Impl::begin_pass(std::uint32_t address, std::uint32_t overw
                       (overwritten & 3u) != 0u ? " (cleared)" : "");
         breadcrumb(command_buffer, label);
     }
+    if (gpu_passes_traced()) {
+        char label[64];
+        std::snprintf(label, sizeof(label), "pass 0x%08x %ux%u%s", address, area.extent.width, area.extent.height,
+                      pass_depthless ? " without depth" : "");
+        pass_timestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, label);
+    }
     vkCmdBeginRenderPass(command_buffer, &pass, VK_SUBPASS_CONTENTS_INLINE);
     perf::count_render_pass();
     static const bool trace_passes = portablekit::env("TRACE_PASSES") != nullptr;
@@ -4889,6 +5122,7 @@ void VulkanRenderer::Impl::end_pass(const char *why) {
     if (trace_passes)
         std::printf("[pass] frame %llu end 0x%08x: %s\n", static_cast<unsigned long long>(frames), current_target, why);
     vkCmdEndRenderPass(command_buffer);
+    if (gpu_passes_traced()) pass_timestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, why);
     pass_active = false;
 }
 
@@ -5016,6 +5250,7 @@ void VulkanRenderer::Impl::upload_texture(VkImage image, std::uint32_t width, st
     // Uploads are synchronous: the GPU finishes everything queued before this
     // returns, which counts as waiting rather than rendering.
     const perf::Clock::time_point wait_start = perf::Clock::now();
+    drain_submits();
     vkQueueSubmit(queue, 1u, &submit, VK_NULL_HANDLE);
     vkQueueWaitIdle(queue);
     perf::add_wait_time(perf::Clock::now() - wait_start, perf::Stall::Upload);
@@ -5276,6 +5511,7 @@ void VulkanRenderer::Impl::make_room_for_texture() {
         slots[slot].retired_textures.push_back(oldest->second);
     } else {
         const perf::Clock::time_point wait_start = perf::Clock::now();
+        drain_submits();
         vkQueueWaitIdle(queue);
         perf::add_wait_time(perf::Clock::now() - wait_start, perf::Stall::Evict);
         destroy_texture(oldest->second);
@@ -5427,7 +5663,7 @@ void VulkanRenderer::Impl::apply_texture_pack() {
     // Every cached texture is dropped, so the next draws decode the originals
     // again and, with the pack on, look them up in it. Off draws exactly what
     // no pack draws.
-    vkDeviceWaitIdle(device);
+    device_wait_idle();
     replacements.clear();
     for (FrameSlot &frame : slots) {
         for (Texture &texture : frame.retired_textures) destroy_texture(texture);
@@ -6719,7 +6955,7 @@ void VulkanRenderer::hold_frame(bool hold) {
     if (!impl.ready || hold == impl.holding) return;
     if (!hold) {
         impl.holding = false;
-        vkDeviceWaitIdle(impl.device);
+        impl.device_wait_idle();
         impl.destroy_target(impl.held);
         impl.held = {};
         return;
@@ -6832,7 +7068,7 @@ void VulkanRenderer::Impl::resize_targets(VkExtent2D extent) {
     // Every target is rebuilt at the new size with its current picture scaled
     // into it, so the paused frame behind the menu, and render-to-texture
     // targets the game reads back, stay intact.
-    vkDeviceWaitIdle(device);
+    device_wait_idle();
     // A held frame has the old size; let the game's own frames show again.
     if (holding) {
         holding = false;
@@ -7032,7 +7268,7 @@ void VulkanRenderer::set_sharp_textures(bool sharp) {
     if (!impl.ready || impl.recording || impl.sharp_textures == sharp) return;
     impl.sharp_textures = sharp;
     // The sampler is part of each texture's descriptor; rewrite them all.
-    vkDeviceWaitIdle(impl.device);
+    impl.device_wait_idle();
     const auto rewrite = [&](Impl::Texture &texture) {
         if (texture.descriptor == VK_NULL_HANDLE) return;
         VkDescriptorImageInfo image_info{impl.texture_sampler(), texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -7153,7 +7389,7 @@ void VulkanRenderer::shutdown_ui() {
     if (impl_) impl_->sync();  // the render thread's state, touched here
     Impl &impl = *impl_;
     if (!impl.ui_ready) return;
-    vkDeviceWaitIdle(impl.device);
+    impl.device_wait_idle();
     ImGui_ImplVulkan_Shutdown();
     impl.ui_ready = false;
     for (VkFramebuffer framebuffer : impl.ui_framebuffers) vkDestroyFramebuffer(impl.device, framebuffer, nullptr);
@@ -7234,6 +7470,7 @@ void VulkanRenderer::begin_frame() {
     vkResetFences(impl.device, 1u, &impl.frame_fence);
     impl.release_frame_uploads(impl.slot);
     impl.collect_gpu_time(impl.slot);
+    if (Impl::gpu_passes_traced()) impl.report_pass_times(impl.slot);
     impl.compare_gpu_decode(impl.slot);
     // With one frame in flight its write-back is taken here, as before;
     // with more, write_back_frame() takes it.
@@ -7259,6 +7496,22 @@ void VulkanRenderer::begin_frame() {
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(impl.command_buffer, &begin);
     impl.breadcrumb(impl.command_buffer, "frame begins");
+    if (Impl::gpu_passes_traced() && impl.gpu_timer != VK_NULL_HANDLE) {
+        if (impl.pass_timer == VK_NULL_HANDLE) {
+            VkQueryPoolCreateInfo query_info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            query_info.queryCount = Impl::kMaxSlots * Impl::kPassTimerQueries;
+            if (vkCreateQueryPool(impl.device, &query_info, nullptr, &impl.pass_timer) != VK_SUCCESS)
+                impl.pass_timer = VK_NULL_HANDLE;
+        }
+        if (impl.pass_timer != VK_NULL_HANDLE) {
+            vkCmdResetQueryPool(impl.command_buffer, impl.pass_timer, impl.slot * Impl::kPassTimerQueries,
+                                Impl::kPassTimerQueries);
+            impl.pass_times[impl.slot].labels.clear();
+            impl.pass_times[impl.slot].frame = impl.frames;
+            impl.pass_timestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, "frame begins");
+        }
+    }
     if (impl.gpu_timer != VK_NULL_HANDLE) {
         vkCmdResetQueryPool(impl.command_buffer, impl.gpu_timer, impl.gpu_timer_base(), 2u * kGpuTimerSegments);
         impl.gpu_timer_used = 0u;
@@ -7273,8 +7526,9 @@ void VulkanRenderer::begin_frame() {
     // still draw from is waited for first (only when interpolation has just
     // been turned on or off, as their regions follow each other otherwise).
     for (std::uint32_t other = 0; other < Impl::kMaxSlots; ++other) {
-        if (other != impl.slot && impl.slots[other].region == region &&
-            vkGetFenceStatus(impl.device, impl.slots[other].fence) != VK_SUCCESS) {
+        if (other == impl.slot || impl.slots[other].region != region) continue;
+        impl.fence_submitted(impl.slots[other].fence);
+        if (vkGetFenceStatus(impl.device, impl.slots[other].fence) != VK_SUCCESS) {
             const perf::Clock::time_point region_start = perf::Clock::now();
             impl.wait_fence(impl.slots[other].fence, "the wait for the frame before");
             perf::add_wait_time(perf::Clock::now() - region_start, perf::Stall::Fence);
@@ -7332,7 +7586,7 @@ void VulkanRenderer::upload_frame_now(std::uint32_t display_address, const std::
     if (impl.upload_extent.width != width || impl.upload_extent.height != height) {
         // Nothing recorded so far this frame uses the old image yet.
         const perf::Clock::time_point idle_start = perf::Clock::now();
-        vkDeviceWaitIdle(impl.device);
+        impl.device_wait_idle();
         perf::note_stall(perf::Stall::Idle, perf::Clock::now() - idle_start);
         if (!impl.create_upload(width, height, error)) {
             std::cerr << "Renderer: cannot upload frames (" << error << ")\n";
@@ -8695,6 +8949,7 @@ void VulkanRenderer::read_back_framebuffer(std::uint32_t source, GuestMemory &me
     submit.commandBufferCount = impl.frame_batch(impl.command_buffer, batch);
     submit.pCommandBuffers = batch.data();
     const perf::Clock::time_point wait_start = perf::Clock::now();
+    impl.drain_submits();
     vkQueueSubmit(impl.queue, 1u, &submit, impl.frame_fence);
     // The frame before, submitted earlier, has finished too; its write-back
     // is taken first, as it is older than this one.
@@ -8933,6 +9188,7 @@ void VulkanRenderer::Impl::submit_frame() {
     submit.commandBufferCount = frame_batch(command_buffer, batch);
     submit.pCommandBuffers = batch.data();
     const perf::Clock::time_point submit_start = perf::Clock::now();
+    drain_submits();
     if (vkQueueSubmit(queue, 1u, &submit, frame_fence) == VK_ERROR_DEVICE_LOST) device_lost("a frame's submit");
     perf::add_wait_time(perf::Clock::now() - submit_start, perf::Stall::Submit);
     recording = false;
@@ -9553,7 +9809,7 @@ void VulkanRenderer::Impl::check_replay() {
         return;
     std::string error;
     if (blend_targets[0].color == VK_NULL_HANDLE && !create_target(blend_targets[0], error)) return;
-    vkDeviceWaitIdle(device);
+    device_wait_idle();
     const auto draw = [&](float t) {
         run_commands([&](VkCommandBuffer commands) { replay(commands, 0u, t); });
         return read_image(blend_targets[0].color);
@@ -9963,7 +10219,7 @@ bool VulkanRenderer::capture_frame(const std::string &path) {
     if (impl_) impl_->sync();  // the render thread's state, touched here
     Impl &impl = *impl_;
     if (!impl.ready) return false;
-    vkDeviceWaitIdle(impl.device);
+    impl.device_wait_idle();
 
     auto shown = impl.targets.find(impl.presented_target);
     if (shown == impl.targets.end()) return false;
@@ -10007,6 +10263,7 @@ bool VulkanRenderer::capture_frame(const std::string &path) {
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1u;
     submit.pCommandBuffers = &commands;
+    impl.drain_submits();
     vkQueueSubmit(impl.queue, 1u, &submit, VK_NULL_HANDLE);
     vkQueueWaitIdle(impl.queue);
     vkFreeCommandBuffers(impl.device, impl.command_pool, 1u, &commands);
@@ -10039,6 +10296,7 @@ bool VulkanRenderer::capture_frame(const std::string &path) {
 
 void VulkanRenderer::shutdown() {
     if (impl_) impl_->stop_render_thread();
+    if (impl_) impl_->stop_submit_thread();
     if (impl_ && impl_->gamepad != nullptr) {
         SDL_CloseGamepad(impl_->gamepad);
         impl_->gamepad = nullptr;
@@ -10051,7 +10309,7 @@ void VulkanRenderer::shutdown() {
         return;
     }
     Impl &impl = *impl_;
-    vkDeviceWaitIdle(impl.device);
+    impl.device_wait_idle();
     // The interface may still be up when the game quits from its menu.
     for (Impl::Texture &image : impl.ui_images) impl.destroy_texture(image);
     impl.ui_images.clear();
@@ -10150,6 +10408,7 @@ void VulkanRenderer::shutdown() {
     for (VkSemaphore semaphore : impl.render_finished) vkDestroySemaphore(impl.device, semaphore, nullptr);
     for (Impl::FrameSlot &frame : impl.slots) vkDestroyFence(impl.device, frame.fence, nullptr);
     if (impl.gpu_timer != VK_NULL_HANDLE) vkDestroyQueryPool(impl.device, impl.gpu_timer, nullptr);
+    if (impl.pass_timer != VK_NULL_HANDLE) vkDestroyQueryPool(impl.device, impl.pass_timer, nullptr);
     impl.destroy_upload_buffer();
     vkDestroyCommandPool(impl.device, impl.command_pool, nullptr);
     vkDestroySwapchainKHR(impl.device, impl.swapchain, nullptr);
