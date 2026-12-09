@@ -28,6 +28,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
@@ -42,6 +43,12 @@
 #include <memory>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <csignal>
+#include <map>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace portablekit {
 namespace {
@@ -309,6 +316,138 @@ void block_transfer(Runtime &rt, const gpu::BlockTransfer &transfer) {
 #endif
 }
 
+// <prefix>_TRACE_LIST_HAZARDS=1 (Linux, lists on the game's thread): which
+// guest memory a display list reads that the game rewrites before its next
+// list, which a list running beside the game (<prefix>_PARALLEL_LISTS) could
+// read half rewritten. While a list runs, guest RAM is protected so that each
+// page it touches faults once and is noted; at its end those pages are
+// hashed, and at the next enqueue hashed again. Every 300 lists the changed
+// pages are printed as ranges of guest addresses, with how many lists saw each
+// change. Pages a host thread touched at the same time (audio) are noted too.
+namespace list_hazards {
+#if defined(__linux__)
+constexpr std::size_t kPage = 4096u;
+struct State {
+    std::uint8_t *first{};  // first whole page of guest RAM
+    std::size_t pages{};
+    std::uint32_t guest_first{};
+    std::vector<std::uint8_t> touched;
+    std::vector<std::pair<std::size_t, std::uint64_t>> hashes;  // page, hash at the list's end
+    std::map<std::size_t, std::uint32_t> changed;               // page, lists it changed after
+    std::uint32_t lists{};
+    struct sigaction previous{};
+};
+State &state() {
+    static State s;
+    return s;
+}
+std::atomic<bool> armed{false};
+
+void on_fault(int signal, siginfo_t *info, void *context) {
+    State &s = state();
+    auto *address = static_cast<std::uint8_t *>(info->si_addr);
+    if (armed.load() && address >= s.first && address < s.first + s.pages * kPage) {
+        const std::size_t page = static_cast<std::size_t>(address - s.first) / kPage;
+        s.touched[page] = 1u;
+        mprotect(s.first + page * kPage, kPage, PROT_READ | PROT_WRITE);
+        return;
+    }
+    // Not ours: the handler there was before, for the fault to run into again.
+    sigaction(signal, &s.previous, nullptr);
+    (void)context;
+}
+
+bool enabled() {
+    static const bool on = portablekit::env("TRACE_LIST_HAZARDS") != nullptr;
+    return on;
+}
+
+std::uint64_t hash_page(const std::uint8_t *page) {
+    std::uint64_t h = 1469598103934665603ull;
+    for (std::size_t i = 0; i < kPage; i += 8u) {
+        std::uint64_t word;
+        std::memcpy(&word, page + i, 8u);
+        h = (h ^ word) * 1099511628211ull;
+    }
+    return h;
+}
+
+void begin(Runtime &rt) {
+    State &s = state();
+    if (s.first == nullptr) {
+        constexpr std::uint32_t kRamBase = 0x08000000u;
+        auto *ram = rt.memory().raw_pointer(kRamBase, rt.memory().size());
+        const auto start = (reinterpret_cast<std::uintptr_t>(ram) + kPage - 1u) & ~(kPage - 1u);
+        const auto end = (reinterpret_cast<std::uintptr_t>(ram) + rt.memory().size()) & ~(kPage - 1u);
+        s.first = reinterpret_cast<std::uint8_t *>(start);
+        s.pages = (end - start) / kPage;
+        s.guest_first = kRamBase + static_cast<std::uint32_t>(start - reinterpret_cast<std::uintptr_t>(ram));
+        s.touched.assign(s.pages, 0u);
+        struct sigaction action{};
+        action.sa_sigaction = on_fault;
+        action.sa_flags = SA_SIGINFO;
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGSEGV, &action, &s.previous);
+        std::cout << "[hazard] tracing the guest memory display lists read, " << s.pages << " pages" << std::endl;
+    }
+    std::fill(s.touched.begin(), s.touched.end(), 0u);
+    armed = true;
+    mprotect(s.first, s.pages * kPage, PROT_NONE);
+}
+
+void end() {
+    State &s = state();
+    mprotect(s.first, s.pages * kPage, PROT_READ | PROT_WRITE);
+    armed = false;
+    s.hashes.clear();
+    for (std::size_t page = 0; page < s.pages; ++page)
+        if (s.touched[page] != 0u) s.hashes.emplace_back(page, hash_page(s.first + page * kPage));
+}
+
+// At the next enqueue: what changed since the last list's end.
+void check() {
+    State &s = state();
+    if (s.first == nullptr) return;
+    for (const auto &[page, hash] : s.hashes)
+        if (hash_page(s.first + page * kPage) != hash) ++s.changed[page];
+    if (++s.lists % 300u != 0u) return;
+    std::cout << "[hazard] after " << s.lists << " lists, pages read by a list and rewritten before the next ("
+              << s.hashes.size() << " pages read by the last list):\n";
+    // Contiguous pages as one range, with the most lists any of them changed after.
+    std::size_t run_start = 0u, run_end = 0u;
+    std::uint32_t run_most = 0u;
+    bool open = false;
+    const auto flush = [&] {
+        if (!open) return;
+        std::printf("  0x%08X-0x%08X  %zu KiB, changed after up to %u lists\n",
+                    s.guest_first + static_cast<std::uint32_t>(run_start * kPage),
+                    s.guest_first + static_cast<std::uint32_t>(run_end * kPage), (run_end - run_start) * kPage / 1024u, run_most);
+        open = false;
+    };
+    for (const auto &[page, count] : s.changed) {
+        if (open && page == run_end) {
+            run_end = page + 1u;
+            run_most = std::max(run_most, count);
+            continue;
+        }
+        flush();
+        run_start = page;
+        run_end = page + 1u;
+        run_most = count;
+        open = true;
+    }
+    flush();
+    std::fflush(stdout);
+    s.changed.clear();
+}
+#else
+bool enabled() { return false; }
+void begin(Runtime &) {}
+void end() {}
+void check() {}
+#endif
+} // namespace list_hazards
+
 void run_ge_list(Runtime &rt, std::uint32_t id) {
     auto found = media().ge_lists.find(id);
     if (found == media().ge_lists.end()) return;
@@ -348,6 +487,8 @@ void run_ge_list(Runtime &rt, std::uint32_t id) {
     media().ge.set_transfer_sink([&rt](const gpu::BlockTransfer &transfer) { block_transfer(rt, transfer); });
 
     bool finished = false;
+    const bool trace_hazards = list_hazards::enabled() && !tls_list_worker;
+    if (trace_hazards) list_hazards::begin(rt);
     try {
         const perf::SplitScope split(perf::Split::Lists);
         list.pc = media().ge.execute(rt.memory(), list.pc, list.stall, finished);
@@ -356,6 +497,7 @@ void run_ge_list(Runtime &rt, std::uint32_t id) {
         log_once("ge-list-error", std::string("[ge] display list aborted: ") + error.what());
         finished = true;
     }
+    if (trace_hazards) list_hazards::end();
     list.done = finished;
     media().ge.set_draw_sink(nullptr);
     media().ge.set_skip_draw(nullptr);
@@ -1036,6 +1178,7 @@ void register_ge(HleRegistrar &hle) {
         // Lists finished on the worker are forgotten here rather than at
         // sceGeDrawSync, which no longer waits for them.
         if (parallel) std::erase_if(media().ge_lists, [](const auto &item) { return item.second.done; });
+        if (list_hazards::enabled() && !parallel) list_hazards::check();
         const std::uint32_t id = media().next_ge_list++;
         GeList list{};
         list.pc = arg(ctx, 0) & 0x0FFFFFFFu;
