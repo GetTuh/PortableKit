@@ -20,7 +20,12 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -79,7 +84,77 @@ struct TrackInfo {
     std::uint32_t skip{};         // decoded samples before position 0
 };
 
+// Decoding ahead: after a track's frame N, frame N + 1 is decoded on this
+// thread while the game runs, and taken if the game asks for it with the same
+// bytes. The game's threads all run on one host thread, so the decoder's time
+// came out of the game's frame. <prefix>_NO_ATRAC_AHEAD=1 decodes only when
+// asked, as before.
+class AheadWorker {
+public:
+    static AheadWorker &instance() {
+        static AheadWorker worker;
+        return worker;
+    }
+    void run(std::function<void()> job) {
+        {
+            const std::lock_guard lock(mutex_);
+            jobs_.push_back(std::move(job));
+        }
+        wake_.notify_one();
+    }
+    ~AheadWorker() {
+        {
+            const std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_one();
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    AheadWorker() : thread_([this] { loop(); }) {}
+    void loop() {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            wake_.wait(lock, [this] { return stop_ || !jobs_.empty(); });
+            if (jobs_.empty()) return;
+            std::function<void()> job = std::move(jobs_.front());
+            jobs_.pop_front();
+            lock.unlock();
+            job();
+            lock.lock();
+        }
+    }
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::deque<std::function<void()>> jobs_;
+    bool stop_{};
+    std::thread thread_;
+};
+
+// A frame being decoded, or decoded, ahead of the game asking for it.
+struct DecodeAhead {
+    std::mutex mutex;
+    std::condition_variable done;
+    bool pending{};
+    std::int64_t frame{-1};
+    std::vector<std::uint8_t> bytes;
+    std::vector<std::int16_t> samples;
+    bool decoded{};
+};
+
 struct AtracContext {
+    AtracContext() = default;
+    AtracContext(const AtracContext &) = delete;
+    AtracContext &operator=(const AtracContext &) = delete;
+    ~AtracContext() { settle(); }
+    // Waits for a frame being decoded ahead: the decoder is the worker's
+    // until then. Every use of `decoder` comes after this.
+    void settle() {
+        std::unique_lock lock(ahead.mutex);
+        ahead.done.wait(lock, [this] { return !ahead.pending; });
+    }
+
     // False for an id sceAtracGetAtracID has handed out with no data yet.
     bool loaded{};
     TrackInfo track;
@@ -118,6 +193,8 @@ struct AtracContext {
     bool low_level{};
     std::uint32_t low_level_frame_bytes{};
     std::uint32_t low_level_out_channels{2u};
+
+    DecodeAhead ahead;
 };
 
 std::array<std::unique_ptr<AtracContext>, kMaxAtracIds> &contexts() {
@@ -236,6 +313,23 @@ std::uint64_t play_order(const AtracContext &context, std::uint32_t offset, std:
     return offset + static_cast<std::uint64_t>(passes) * loop_bytes;
 }
 
+// Starts decoding `frame`, whose bytes are in context.ahead.bytes, on the
+// worker; the decoder is the worker's until context.settle().
+void decode_ahead(AtracContext &context, std::int64_t frame, std::size_t frame_samples) {
+    DecodeAhead &ahead = context.ahead;
+    ahead.frame = frame;
+    ahead.samples.assign(frame_samples * 2u, 0);
+    ahead.pending = true;
+    AheadWorker::instance().run([&context] {
+        DecodeAhead &job = context.ahead;
+        const bool decoded = context.decoder.decode(job.bytes, job.samples.data()) != 0u;
+        const std::lock_guard lock(job.mutex);
+        job.decoded = decoded;
+        job.pending = false;
+        job.done.notify_all();
+    });
+}
+
 // Decodes stream frame `frame` into the cache, reseeding the decoder when the
 // request is not the frame that follows the last one it decoded.
 bool load_frame(const psprecomp::GuestMemory &memory, AtracContext &context, std::int64_t frame) {
@@ -244,20 +338,47 @@ bool load_frame(const psprecomp::GuestMemory &memory, AtracContext &context, std
     const std::size_t frame_samples = audio::atrac_frame_samples(track.codec);
     context.cached.assign(frame_samples * 2u, 0);
     std::vector<std::uint8_t> bytes(track.block_align);
-    const auto decode = [&](std::int64_t index) {
+    // The bytes of frame `index` as the game has them now, or false when they
+    // are not there (yet).
+    const auto frame_bytes = [&](std::int64_t index, std::vector<std::uint8_t> &into) {
         const std::uint64_t offset = track.data_offset + static_cast<std::uint64_t>(index) * track.block_align;
+        into.resize(track.block_align);
         if (context.streaming) {
             if (offset < context.stored_from ||
                 offset + track.block_align > context.stored_from + context.stored.size())
                 return false;
             const auto start = context.stored.begin() + static_cast<std::ptrdiff_t>(offset - context.stored_from);
-            std::copy(start, start + track.block_align, bytes.begin());
-            return context.decoder.decode(bytes, context.cached.data()) != 0u;
+            std::copy(start, start + track.block_align, into.begin());
+            return true;
         }
         if (offset + track.block_align > std::min(context.buffer_size, track.data_offset + track.data_size)) return false;
-        memory.copy_out(context.buffer + static_cast<std::uint32_t>(offset), bytes);
-        return context.decoder.decode(bytes, context.cached.data()) != 0u;
+        memory.copy_out(context.buffer + static_cast<std::uint32_t>(offset), into);
+        return true;
     };
+    const auto decode = [&](std::int64_t index) {
+        return frame_bytes(index, bytes) && context.decoder.decode(bytes, context.cached.data()) != 0u;
+    };
+    static const bool no_ahead = portablekit::env("NO_ATRAC_AHEAD") != nullptr;
+    context.settle();
+    DecodeAhead &ahead = context.ahead;
+    if (ahead.frame >= 0) {
+        // The decoder has gone past the frame decoded ahead: taken if it is
+        // the one asked for, from the same bytes, else the decoder starts
+        // again below as after a seek.
+        const std::int64_t done = ahead.frame;
+        ahead.frame = -1;
+        const bool same = done == frame && frame_bytes(frame, bytes) && bytes == ahead.bytes;
+        context.next_frame = same ? done + 1 : -1;
+        if (same) {
+            context.cached.swap(ahead.samples);
+            if (!ahead.decoded) std::fill(context.cached.begin(), context.cached.end(), std::int16_t{0});
+            context.cached_frame = frame;
+            const bool decoded = ahead.decoded;
+            // And the one after it.
+            if (!no_ahead && frame_bytes(frame + 1, ahead.bytes)) decode_ahead(context, frame + 1, frame_samples);
+            return decoded;
+        }
+    }
     if (frame != context.next_frame) {
         // A frame's output depends on the ones before it: after a seek, two
         // frames of warm-up make the decoder's state, and so its output,
@@ -270,6 +391,7 @@ bool load_frame(const psprecomp::GuestMemory &memory, AtracContext &context, std
     if (!decoded) std::fill(context.cached.begin(), context.cached.end(), std::int16_t{0});
     context.next_frame = frame + 1;
     context.cached_frame = frame;
+    if (decoded && !no_ahead && frame_bytes(frame + 1, ahead.bytes)) decode_ahead(context, frame + 1, frame_samples);
     return decoded;
 }
 
@@ -534,6 +656,7 @@ void register_atrac_functions(HleRegistrar &hle) {
             return;
         }
         AtracContext &context = *contexts()[id];
+        context.settle();
         auto &memory = rt.memory();
         const std::uint32_t source = arg(ctx, 1);
         const std::uint32_t consumed = arg(ctx, 2);
