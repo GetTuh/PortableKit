@@ -368,6 +368,9 @@ private:
     bool batch_sprites_{};
     std::uint64_t batch_serial_{};
     std::uint64_t state_serial_{};  // moves with every command that changes how a prim draws
+    // The state_serial_ call_'s state was last filled at (fill_draw_state).
+    mutable std::uint64_t call_state_serial_{};
+    mutable bool call_state_valid_{};
     std::vector<std::uint16_t> batch_scratch_;
     void send_draw(DrawCall &call);
     void flush_batch();

@@ -1012,6 +1012,21 @@ void GeState::report_ignored_commands() {
 
 void GeState::fill_draw_state(DrawCall &call) const {
     call.through = (vertex_type_ & (1u << 23u)) != 0u;
+    call.vertex_type = vertex_type_;
+    call.vertex_address = vertex_address_;
+    call.has_vertex_color = ((vertex_type_ >> 2u) & 7u) != 0u;
+    // The rest changes only with a command that moves state_serial_: call_
+    // still holds it from the last draw made with this serial (moving call_
+    // into a batch copies these fields, and nothing else writes them), so
+    // it is copied again only when the serial has moved. About a kilobyte a
+    // draw on the list thread. <prefix>_FULL_DRAW_STATE=1 copies it every time.
+    static const bool full = portablekit::env("FULL_DRAW_STATE") != nullptr;
+    const bool own = &call == &call_;
+    if (own && !full && call_state_valid_ && call_state_serial_ == state_serial_) return;
+    if (own) {
+        call_state_valid_ = true;
+        call_state_serial_ = state_serial_;
+    }
     call.texture = texture_;
     call.target = target_;
     call.blend = blend_;
@@ -1023,11 +1038,8 @@ void GeState::fill_draw_state(DrawCall &call) const {
     call.cull_clockwise = cull_clockwise_;
     call.clear_mode = clear_mode_;
     call.clear_flags = clear_flags_;
-    call.vertex_type = vertex_type_;
-    call.vertex_address = vertex_address_;
     call.material_color = material_color_;
     call.lighting_enabled = lighting_enabled_;
-    call.has_vertex_color = ((vertex_type_ >> 2u) & 7u) != 0u;
     call.lighting = lighting_;
     call.fog = fog_;
     call.environment_version = environment_version_;
@@ -1214,8 +1226,14 @@ void GeState::send_draw(DrawCall &call) {
         return;
     }
     // The prim opens a batch: its call becomes the batch, and the batch's old
-    // buffers go back to be decoded into.
-    std::swap(batch_, call);
+    // buffers go back to be decoded into. Moved rather than swapped: a swap
+    // copies the whole call three times, a move copies its state once and
+    // leaves it in `call` as well (see fill_draw_state).
+    std::vector<Vertex> spare_vertices = std::move(batch_.vertices);
+    std::vector<std::uint16_t> spare_indices = std::move(batch_.indices);
+    batch_ = std::move(call);
+    call.vertices = std::move(spare_vertices);
+    call.indices = std::move(spare_indices);
     batch_open_ = true;
     batch_indexed_ = false;
     batch_sprites_ = sprites;
