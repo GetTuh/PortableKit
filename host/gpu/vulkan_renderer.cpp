@@ -7,6 +7,7 @@
 #include "frame_interpolation.hpp"
 #include "frame_pacing.hpp"
 #include "replacement_textures.hpp"
+#include "sunxi_display.hpp"
 #include "texture_decode.hpp"
 #include "triangle_indices.hpp"
 #include "texture_pack.hpp"
@@ -1351,6 +1352,29 @@ struct VulkanRenderer::Impl {
     };
     std::array<Staging, 4> overlay_staging{};
     std::vector<std::uint32_t> overlay_pixels;
+
+    // <prefix>_DIRECT_DISPLAY: game frames shown by an Allwinner display
+    // engine's own layer (sunxi_display.hpp) in place of a present. Each is
+    // copied into a buffer of its command buffer's and shown once the next
+    // frame is submitted, so the GPU and the CPU still overlap.
+    std::unique_ptr<SunxiDisplay> direct_display;
+    std::array<Staging, 4> direct_staging{};
+    VkExtent2D direct_staging_extent{};
+    bool direct_coherent{true};
+    struct DirectFrame {
+        bool pending{};
+        VkFence fence{};
+        std::uint32_t staging{};
+        VkExtent2D extent{};
+        VkRect2D rect{};  // in the window's coordinates
+        bool overlay{};
+    };
+    DirectFrame direct_pending{};
+    bool ensure_direct_staging(VkExtent2D extent);
+    void destroy_direct_staging();
+    // Shows the frame waiting to be shown; `wait`: its fence is not known to
+    // have been waited on yet.
+    void show_direct_pending(bool wait);
 
     // Frames the game writes to memory without the GE (upload_frame): copied
     // through a mapped staging buffer into an image the size of the frame,
@@ -3448,6 +3472,9 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
     vkGetPhysicalDeviceSurfacePresentModesKHR(impl.physical_device, impl.surface, &mode_count,
                                               impl.present_modes.data());
     if (!impl.create_swapchain(error)) return false;
+#if defined(__linux__) && !defined(__ANDROID__)
+    impl.direct_display = SunxiDisplay::open();
+#endif
     // No target exists yet: they are made at this size when first drawn.
     impl.target_extent = impl.wanted_target_extent();
     impl.note_target_extent();
@@ -5169,6 +5196,66 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
         end_gpu_segment(commands);
         slots[slot].gpu_timer_pending = gpu_timer_used;
     }
+    if (direct_display) {
+        const bool direct = !acquired_image && source != VK_NULL_HANDLE && game_frame && !draw_ui &&
+                            fence != VK_NULL_HANDLE && capture_path.empty() &&
+                            antialiasing != settings::Antialiasing::Fxaa &&
+                            std::fabs(input::motion::level_degrees()) <= 0.01f &&
+                            direct_display->fits(target_extent.width, target_extent.height) &&
+                            ensure_direct_staging(target_extent);
+        if (direct) {
+            const std::uint32_t index = command_index(commands);
+            // This command buffer's last frame finished before it was
+            // recorded again: shown now, before its buffer is written.
+            if (direct_pending.pending && direct_pending.staging == index) show_direct_pending(false);
+            transition(commands, source, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+            copy.imageExtent = {target_extent.width, target_extent.height, 1u};
+            vkCmdCopyImageToBuffer(commands, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   direct_staging[index].buffer, 1u, &copy);
+            transition(commands, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0u, 1u, &host,
+                                 0u, nullptr, 0u, nullptr);
+            vkEndCommandBuffer(commands);
+            std::array<VkCommandBuffer, 2> batch{};
+            const std::uint32_t count = frame_batch(commands, batch);
+            if (main_frame && fence == slots[slot].fence && submit_thread_wanted()) {
+                slots[slot].submit_ticket = submit_later([this, batch, count, fence] {
+                    VkSubmitInfo work{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    work.commandBufferCount = count;
+                    work.pCommandBuffers = batch.data();
+                    const perf::Clock::time_point submit_start = perf::Clock::now();
+                    if (vkQueueSubmit(queue, 1u, &work, fence) == VK_ERROR_DEVICE_LOST) {
+                        submit_lost = "a frame's submit";
+                        return;
+                    }
+                    perf::add_wait_time(perf::Clock::now() - submit_start, perf::Stall::Submit);
+                });
+            } else {
+                drain_submits();
+                VkSubmitInfo work{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                work.commandBufferCount = count;
+                work.pCommandBuffers = batch.data();
+                if (vkQueueSubmit(queue, 1u, &work, fence) == VK_ERROR_DEVICE_LOST) device_lost("a frame's submit");
+            }
+            // The frame before goes on screen now that this one is on its way.
+            if (direct_pending.pending) show_direct_pending(true);
+            direct_pending = {true, fence, index, target_extent, content_rect, overlay_visible.load()};
+            if (main_frame) recording = false;
+            return;
+        }
+        // The normal path shows this one: the layer goes so the window shows.
+        if (has_content && direct_display->shown()) {
+            direct_pending.pending = false;
+            direct_display->hide();
+        }
+    }
     const VkSemaphore acquire = acquire_semaphore(commands);
 
     std::uint32_t image_index = 0u;
@@ -5423,6 +5510,105 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
     }
     if (main_frame) recording = false;
     if (capture) write_capture(fence);
+}
+
+bool VulkanRenderer::Impl::ensure_direct_staging(VkExtent2D extent) {
+    if (direct_staging[0].buffer != VK_NULL_HANDLE && direct_staging_extent.width == extent.width &&
+        direct_staging_extent.height == extent.height)
+        return true;
+    if (direct_staging[0].buffer != VK_NULL_HANDLE) {
+        drain_submits();
+        vkDeviceWaitIdle(device);
+        direct_pending.pending = false;
+        destroy_direct_staging();
+    }
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(extent.width) * extent.height * 4u;
+    VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer_info.size = bytes;
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkPhysicalDeviceMemoryProperties memory_properties{};
+    vkGetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
+    for (Staging &staging : direct_staging) {
+        if (vkCreateBuffer(device, &buffer_info, nullptr, &staging.buffer) != VK_SUCCESS) break;
+        VkMemoryRequirements requirements{};
+        vkGetBufferMemoryRequirements(device, staging.buffer, &requirements);
+        // The CPU reads it down columns: cached memory, as the write-back.
+        const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        std::int32_t chosen = -1;
+        for (const VkMemoryPropertyFlags wanted :
+             {cached | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, cached,
+              VkMemoryPropertyFlags{VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT}}) {
+            for (std::uint32_t i = 0; i < memory_properties.memoryTypeCount && chosen < 0; ++i)
+                if ((requirements.memoryTypeBits & (1u << i)) != 0u &&
+                    (memory_properties.memoryTypes[i].propertyFlags & wanted) == wanted)
+                    chosen = static_cast<std::int32_t>(i);
+            if (chosen >= 0) break;
+        }
+        if (chosen < 0) break;
+        direct_coherent =
+            (memory_properties.memoryTypes[chosen].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
+        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocate.allocationSize = requirements.size;
+        allocate.memoryTypeIndex = static_cast<std::uint32_t>(chosen);
+        if (vkAllocateMemory(device, &allocate, nullptr, &staging.memory) != VK_SUCCESS) break;
+        vkBindBufferMemory(device, staging.buffer, staging.memory, 0u);
+        if (vkMapMemory(device, staging.memory, 0u, VK_WHOLE_SIZE, 0u, &staging.mapped) != VK_SUCCESS) break;
+    }
+    for (const Staging &staging : direct_staging) {
+        if (staging.mapped == nullptr) {
+            std::cout << "[display] no buffer for the display engine's copy: presenting through Vulkan\n";
+            destroy_direct_staging();
+            direct_display.reset();
+            return false;
+        }
+    }
+    direct_staging_extent = extent;
+    return true;
+}
+
+void VulkanRenderer::Impl::destroy_direct_staging() {
+    for (Staging &staging : direct_staging) {
+        if (staging.mapped != nullptr) vkUnmapMemory(device, staging.memory);
+        vkDestroyBuffer(device, staging.buffer, nullptr);
+        vkFreeMemory(device, staging.memory, nullptr);
+        staging = Staging{};
+    }
+    direct_staging_extent = {};
+}
+
+void VulkanRenderer::Impl::show_direct_pending(bool wait) {
+    const DirectFrame frame = direct_pending;
+    direct_pending.pending = false;
+    if (!frame.pending || !direct_display) return;
+    if (wait) {
+        const perf::Clock::time_point wait_start = perf::Clock::now();
+        wait_fence(frame.fence, "a frame for the display engine");
+        perf::add_wait_time(perf::Clock::now() - wait_start, perf::Stall::Fence);
+    }
+    const Staging &staging = direct_staging[frame.staging];
+    if (!direct_coherent) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = staging.memory;
+        range.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(device, 1u, &range);
+    }
+    // The window's rectangle for the picture, on the panel.
+    const double scale_x = static_cast<double>(direct_display->panel_width()) / std::max(1u, swapchain_extent.width);
+    const double scale_y = static_cast<double>(direct_display->panel_height()) / std::max(1u, swapchain_extent.height);
+    const int x = static_cast<int>(frame.rect.offset.x * scale_x + 0.5);
+    const int y = static_cast<int>(frame.rect.offset.y * scale_y + 0.5);
+    const int w = static_cast<int>(frame.rect.extent.width * scale_x + 0.5);
+    const int h = static_cast<int>(frame.rect.extent.height * scale_y + 0.5);
+    const std::uint32_t *overlay = nullptr;
+    if (frame.overlay && !overlay_pixels.empty()) {
+        perf::draw_overlay(overlay_pixels.data());
+        overlay = overlay_pixels.data();
+    }
+    const perf::Clock::time_point copy_start = perf::Clock::now();
+    direct_display->show(static_cast<const std::uint32_t *>(staging.mapped), frame.extent.width, frame.extent.height,
+                         frame.extent.width, false, x, y, w, h, overlay, perf::kOverlayWidth, perf::kOverlayHeight);
+    perf::note_stall(perf::Stall::Copy, perf::Clock::now() - copy_start);
 }
 
 // Writes the image copied by submit_and_present once its frame has finished.
@@ -11127,6 +11313,8 @@ void VulkanRenderer::shutdown() {
     if (impl.ui_ready && ImGui::GetCurrentContext() != nullptr) ImGui_ImplVulkan_Shutdown();
     impl.ui_ready = false;
     impl.destroy_swapchain_views();
+    impl.direct_display.reset();
+    impl.destroy_direct_staging();
     impl.destroy_drawn_present();
     impl.destroy_level_pipeline();
     impl.destroy_opaque_pipeline();

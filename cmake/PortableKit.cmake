@@ -98,6 +98,7 @@ set(PORTABLEKIT_RENDERER_SOURCES
     host/gpu/frame_interpolation.cpp
     host/gpu/frame_pacing.cpp
     host/gpu/replacement_textures.cpp
+    host/gpu/sunxi_display.cpp
     host/gpu/vulkan_renderer.cpp
     host/ui/file_browser.cpp
     host/ui/font_menu.cpp
