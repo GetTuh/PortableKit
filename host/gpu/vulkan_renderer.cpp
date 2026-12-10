@@ -115,11 +115,12 @@ void report_frame_space_full(const char *what) {
 }
 constexpr std::size_t kMaxCachedTextures = 1024u;
 // Descriptor sets for sampling render targets as textures: two per target
-// (with its alpha, and with alpha forced to one for 5650 textures), and two
-// per extract (framebuffer_extract()), of which there are at most
-// kMaxFramebufferExtracts: shadows and other effects, a few a frame.
+// for its copy and two for the target itself (with its alpha, and with alpha
+// forced to one for 5650 textures), and two per extract
+// (framebuffer_extract()), of which there are at most kMaxFramebufferExtracts:
+// shadows and other effects, a few a frame.
 constexpr std::size_t kMaxFramebufferExtracts = 32u;
-constexpr std::size_t kMaxFramebufferTextureSets = 64u + 2u * kMaxFramebufferExtracts;
+constexpr std::size_t kMaxFramebufferTextureSets = 128u + 2u * kMaxFramebufferExtracts;
 // GPU timestamps: a pair around each command buffer a frame submits. A frame
 // normally submits one; each GE block transfer that reads a framebuffer back
 // splits it once more.
@@ -963,6 +964,9 @@ struct VulkanRenderer::Impl {
         times.labels.push_back(std::move(label));
     }
     void report_pass_times(std::uint32_t from);
+    // Draws and vertices recorded in the open pass, for the report above.
+    std::uint32_t pass_draws{};
+    std::uint32_t pass_vertices{};
     // Signalled by the presentation engine for each swapchain image a frame
     // or a present between flips acquires, one per command buffer that
     // presents (see acquire_semaphore()); and signalled by a submission for
@@ -1366,6 +1370,13 @@ struct VulkanRenderer::Impl {
         // texture reads is copied (a bloom chain reads a corner of its buffer
         // twenty times a frame). <prefix>_NO_PARTIAL_COPIES copies all of it.
         std::vector<VkRect2D> copied;
+        // The target sampled as it is, by draws into another target: no copy
+        // (direct_sampling()). While sampled_direct, its colour is in
+        // SHADER_READ_ONLY_OPTIMAL; restore_attachment() puts it back before
+        // anything else uses it.
+        VkImageView direct_opaque_view{};
+        std::array<VkDescriptorSet, 2> direct_descriptors{};
+        bool sampled_direct{};
         // The part of the target the game draws into: the union of its draws'
         // scissors this frame (area_frame, of frame area_frame_number) and in
         // the frame it was drawn before (area_hint). A pass covers that much,
@@ -1780,6 +1791,8 @@ struct VulkanRenderer::Impl {
         vkCmdDrawIndexed(command_buffer, group.index_count, 1u, 0u, 0,
                          group.raw ? static_cast<std::uint32_t>(group.vertex_base) : 0u);
         perf::count_recorded_draws(1u);
+        ++pass_draws;
+        pass_vertices += group.index_count;
     }
     // Sets what differs between `state` and what is recorded already.
     void record_state(const DrawState &state) {
@@ -2408,7 +2421,36 @@ struct VulkanRenderer::Impl {
     // The sampled copy of the target at `source.address`; the texture reads `width` x
     // `height` guest pixels of it from (source.x, source.y).
     VkDescriptorSet framebuffer_descriptor(const FramebufferTexture &source, std::uint32_t width,
-                                           std::uint32_t height, bool opaque);
+                                           std::uint32_t height, bool opaque, std::uint32_t drawing_into);
+    // A draw into one target that samples another reads the other as it is,
+    // in SHADER_READ_ONLY_OPTIMAL, instead of a copy of it: on a PowerVR
+    // GE8300 each copy between passes costs about 0.3 ms of GPU time.
+    // <prefix>_NO_DIRECT_SAMPLING=1 always copies, as before.
+    [[nodiscard]] static bool direct_sampling() {
+        static const bool off = portablekit::env("NO_DIRECT_SAMPLING") != nullptr;
+        return !off;
+    }
+    VkDescriptorSet sample_directly(Target &target, bool opaque);
+    // Back to COLOR_ATTACHMENT_OPTIMAL, the layout everything else expects, if
+    // a draw sampled it directly; outside a render pass.
+    void restore_attachment(Target &target) {
+        if (!target.sampled_direct) return;
+        transition(command_buffer, target.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        target.sampled_direct = false;
+    }
+    void restore_attachments() {
+        for (auto &[address, target] : targets) restore_attachment(target);
+    }
+    // Passes that end while draws go on keep targets sampled directly as
+    // they are; any other end (a frame's submit or present, a read back, an
+    // upload, the interface) puts every one back first.
+    [[nodiscard]] static bool pass_ends_in_draw(const char *why) {
+        for (const char *in_draw : {"a framebuffer sampled", "a framebuffer sampled directly", "a framebuffer extracted",
+                                    "no pass or another target", "depth needed", "area grows"})
+            if (std::strcmp(why, in_draw) == 0) return true;
+        return false;
+    }
     // A piece of a target copied into an image of its own, the texture's
     // size, so the texture's edges are the image's: clamping and repeating
     // then work on the texture as the GE does, where the target's copy would
@@ -4981,6 +5023,9 @@ void VulkanRenderer::Impl::write_capture(VkFence fence) {
 void VulkanRenderer::Impl::destroy_target(Target &target) {
     for (VkDescriptorSet &descriptor : target.copy_descriptors)
         if (descriptor != VK_NULL_HANDLE) vkFreeDescriptorSets(device, descriptor_pool, 1u, &descriptor);
+    for (VkDescriptorSet &descriptor : target.direct_descriptors)
+        if (descriptor != VK_NULL_HANDLE) vkFreeDescriptorSets(device, descriptor_pool, 1u, &descriptor);
+    vkDestroyImageView(device, target.direct_opaque_view, nullptr);
     vkDestroyImageView(device, target.copy_opaque_view, nullptr);
     vkDestroyImageView(device, target.copy_view, nullptr);
     vkDestroyImage(device, target.copy, nullptr);
@@ -5034,7 +5079,8 @@ VulkanRenderer::Impl::Target *VulkanRenderer::Impl::target_for(std::uint32_t add
 bool VulkanRenderer::Impl::create_target(Target &target, std::string &error) {
     if (!create_image(target_extent.width, target_extent.height, VK_FORMAT_R8G8B8A8_UNORM,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                          VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                          (direct_sampling() ? VK_IMAGE_USAGE_SAMPLED_BIT : VkImageUsageFlags{}),
                       target.color,
                       target.color_memory, target.color_view, VK_IMAGE_ASPECT_COLOR_BIT, error))
         return false;
@@ -5116,6 +5162,7 @@ void VulkanRenderer::Impl::begin_pass(std::uint32_t address, std::uint32_t overw
     std::string error;
     Target *target = target_for(address, error);
     if (target == nullptr) return;
+    restore_attachment(*target);
     if (!target->initialized) {
         // Attachments are loaded, not cleared, so a new target starts undefined:
         // move it into the layouts the render pass expects once. Its colour
@@ -5170,6 +5217,8 @@ void VulkanRenderer::Impl::begin_pass(std::uint32_t address, std::uint32_t overw
     pass_area = area;
     pass_overwritten = overwritten;
     pass_drawn = false;
+    pass_draws = 0u;
+    pass_vertices = 0u;
     pass.framebuffer = target->framebuffer;
     pass.renderArea = area;
     if (breadcrumbs.write != nullptr) {
@@ -5202,12 +5251,20 @@ void VulkanRenderer::Impl::begin_pass(std::uint32_t address, std::uint32_t overw
 
 void VulkanRenderer::Impl::end_pass(const char *why) {
     flush_group();
-    if (!pass_active) return;
+    if (!pass_active) {
+        if (!pass_ends_in_draw(why)) restore_attachments();
+        return;
+    }
     static const bool trace_passes = portablekit::env("TRACE_PASSES") != nullptr;
     if (trace_passes)
         std::printf("[pass] frame %llu end 0x%08x: %s\n", static_cast<unsigned long long>(frames), current_target, why);
     vkCmdEndRenderPass(command_buffer);
-    if (gpu_passes_traced()) pass_timestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, why);
+    if (!pass_ends_in_draw(why)) restore_attachments();
+    if (gpu_passes_traced()) {
+        char label[96];
+        std::snprintf(label, sizeof(label), "%s (%u draws, %u vertices)", why, pass_draws, pass_vertices);
+        pass_timestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, label);
+    }
     pass_active = false;
 }
 
@@ -5977,6 +6034,7 @@ void VulkanRenderer::Impl::record_writeback(std::uint32_t address) {
             return;
         }
     }
+    restore_attachment(target);
     transition(command_buffer, target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     transition(command_buffer, writeback_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -6125,13 +6183,20 @@ std::uint32_t VulkanRenderer::Impl::target_address(const Target &target) const {
 }
 
 VkDescriptorSet VulkanRenderer::Impl::framebuffer_descriptor(const FramebufferTexture &source, std::uint32_t width,
-                                                             std::uint32_t height, bool opaque) {
+                                                             std::uint32_t height, bool opaque,
+                                                             std::uint32_t drawing_into) {
     const perf::SplitScope split(perf::Split::Texture);
     // Drawn in an earlier draw, which made it; one given up before its pass
     // began did not.
     const auto source_target = targets.find(source.address);
     if (source_target == targets.end() || !source_target->second.initialized) return VK_NULL_HANDLE;
     Target &target = source_target->second;
+    // Another target than the one drawn into is read as it is. Not while
+    // frames are interpolated: those replay draws later, when the target
+    // may hold something else.
+    const auto drawn = targets.find(drawing_into);
+    if (direct_sampling() && !interpolating && (drawn == targets.end() || &drawn->second != &target))
+        if (const VkDescriptorSet direct = sample_directly(target, opaque); direct != VK_NULL_HANDLE) return direct;
     if (target.copy == VK_NULL_HANDLE) {
         std::string error;
         if (!create_image(target_extent.width, target_extent.height, VK_FORMAT_R8G8B8A8_UNORM,
@@ -6200,6 +6265,7 @@ VkDescriptorSet VulkanRenderer::Impl::framebuffer_descriptor(const FramebufferTe
     });
     if (!held) {
         end_pass("a framebuffer sampled");
+        restore_attachment(target);
         transition(command_buffer, target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         transition(command_buffer, target.copy,
@@ -6229,6 +6295,54 @@ VkDescriptorSet VulkanRenderer::Impl::framebuffer_descriptor(const FramebufferTe
         target.copy_valid = true;
     }
     return target.copy_descriptors[opaque ? 1u : 0u];
+}
+
+VkDescriptorSet VulkanRenderer::Impl::sample_directly(Target &target, bool opaque) {
+    if (target.direct_descriptors[0] == VK_NULL_HANDLE) {
+        VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        view_info.image = target.color;
+        view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        view_info.components.a = VK_COMPONENT_SWIZZLE_ONE;
+        view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        if (target.direct_opaque_view == VK_NULL_HANDLE &&
+            vkCreateImageView(device, &view_info, nullptr, &target.direct_opaque_view) != VK_SUCCESS) {
+            target.direct_opaque_view = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+        std::array<VkDescriptorSet, 2> sets{};
+        for (std::size_t i = 0; i < sets.size(); ++i) {
+            VkDescriptorSetAllocateInfo descriptor_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            descriptor_info.descriptorPool = descriptor_pool;
+            descriptor_info.descriptorSetCount = 1u;
+            descriptor_info.pSetLayouts = &descriptor_layout;
+            if (vkAllocateDescriptorSets(device, &descriptor_info, &sets[i]) != VK_SUCCESS) {
+                if (i == 1u) vkFreeDescriptorSets(device, descriptor_pool, 1u, &sets[0]);
+                return VK_NULL_HANDLE;
+            }
+            VkDescriptorImageInfo image_info{framebuffer_sampler(), i == 0u ? target.color_view : target.direct_opaque_view,
+                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = sets[i];
+            write.descriptorCount = 1u;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &image_info;
+            vkUpdateDescriptorSets(device, 1u, &write, 0u, nullptr);
+        }
+        target.direct_descriptors = sets;
+    }
+    if (!target.sampled_direct) {
+        // A layout change is recorded between render passes.
+        end_pass("a framebuffer sampled directly");
+        transition(command_buffer, target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        target.sampled_direct = true;
+        static const bool trace_passes = portablekit::env("TRACE_PASSES") != nullptr;
+        if (trace_passes)
+            std::printf("[pass] frame %llu sample 0x%08x directly\n", static_cast<unsigned long long>(frames),
+                        target_address(target));
+    }
+    return target.direct_descriptors[opaque ? 1u : 0u];
 }
 
 VkDescriptorSet VulkanRenderer::Impl::framebuffer_extract(const FramebufferTexture &source, std::uint32_t width,
@@ -6321,6 +6435,7 @@ VkDescriptorSet VulkanRenderer::Impl::framebuffer_extract(const FramebufferTextu
         slot = &extracts.back();
     }
     end_pass("a framebuffer extracted");
+    restore_attachment(target);
     transition(command_buffer, target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     transition(command_buffer, slot->image,
@@ -6353,6 +6468,7 @@ void VulkanRenderer::Impl::extract_ahead(std::uint32_t address) {
     const auto found = targets.find(address);
     if (found == targets.end() || !found->second.initialized) return;
     Target &target = found->second;
+    restore_attachment(target);
     bool source_ready = false;
     for (Extract &e : extracts) {
         if (!e.valid || e.target != &target || e.serial == target.draw_serial || e.used_frame + 1u != frames) continue;
@@ -8690,7 +8806,8 @@ void VulkanRenderer::draw(const DrawCall &call, const GuestDraw &guest, const Gu
                     : VK_NULL_HANDLE;
         const VkDescriptorSet copy =
             source.found() && extracted == VK_NULL_HANDLE
-                ? impl.framebuffer_descriptor(source, call.texture.width, call.texture.height, opaque)
+                ? impl.framebuffer_descriptor(source, call.texture.width, call.texture.height, opaque,
+                                              call.target.color_address)
                 : VK_NULL_HANDLE;
         if (extracted != VK_NULL_HANDLE) {
             // The image is the texture: coordinates and the clamp flags apply
@@ -8957,6 +9074,8 @@ void VulkanRenderer::draw(const DrawCall &call, const GuestDraw &guest, const Gu
                 vkCmdDraw(impl.command_buffer, draw_count, 1u, 0u, 0u);
             }
             perf::count_recorded_draws(1u);
+            ++impl.pass_draws;
+            impl.pass_vertices += draw_count;
             impl.record_draw_for_replay(call, uses_object, skinned_first, state, vertex_start, VK_NULL_HANDLE, 0u,
                                         draw_count, drawn_vertices, false);
         } else {
@@ -9032,6 +9151,8 @@ void VulkanRenderer::draw(const DrawCall &call, const GuestDraw &guest, const Gu
     } else {
         vkCmdDraw(impl.command_buffer, draw_count, 1u, 0u, 0u);
     }
+    ++impl.pass_draws;
+    impl.pass_vertices += draw_count;
     if (impl.interpolating) {
         const Impl::DrawState state{pipeline, texture_descriptor, lighting_offsets, vk_viewport, vk_scissor,
                                     blend_constants, push};
