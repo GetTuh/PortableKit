@@ -2479,8 +2479,9 @@ struct VulkanRenderer::Impl {
     // A draw into `target` that samples it: through a feedback loop, no copy.
     // On a PowerVR GE8300 that saves about 0.4 ms of GPU time a time (twelve
     // passes in a chain: 12 ms with copies, 6.7 ms with the loop).
-    // <prefix>_NO_FEEDBACK_LOOPS=1 copies as before. Only for targets without
-    // depth (bloom chains), so a scene's pass keeps its usual pipelines.
+    // <prefix>_NO_FEEDBACK_LOOPS=1 copies as before. Pipelines with the loop
+    // flag are used only from a target's first such sample to the end of the
+    // frame, so a scene that never samples itself keeps its usual ones.
     VkDescriptorSet sample_in_loop(Target &target, std::uint32_t address, bool opaque);
     void restore_attachments() {
         for (auto &[address, target] : targets) restore_attachment(target);
@@ -6325,7 +6326,7 @@ VkDescriptorSet VulkanRenderer::Impl::framebuffer_descriptor(const FramebufferTe
     const bool itself = drawn != targets.end() && &drawn->second == &target;
     if (direct_sampling() && !interpolating && !itself)
         if (const VkDescriptorSet direct = sample_directly(target, opaque); direct != VK_NULL_HANDLE) return direct;
-    if (feedback_loops && !interpolating && itself && !target.depth_written)
+    if (feedback_loops && !interpolating && itself)
         if (const VkDescriptorSet loop = sample_in_loop(target, drawing_into, opaque); loop != VK_NULL_HANDLE)
             return loop;
     if (target.copy == VK_NULL_HANDLE) {
