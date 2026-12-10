@@ -2288,6 +2288,47 @@ struct VulkanRenderer::Impl {
         vkCmdPipelineBarrier(commands, source.stages, destination.stages, 0u, 0u, nullptr, 0u, nullptr, 1u,
                              &barrier);
     }
+    // Several images' transitions in one barrier. On a PowerVR GE8300 every
+    // vkCmdPipelineBarrier drains the GPU (~0.17 ms): four small copies with
+    // a barrier pair each took 2.4 ms, with their barriers batched 1.0 ms.
+    // The images must be distinct. <prefix>_NO_BATCHED_BARRIERS records one
+    // barrier per image, as before.
+    struct Transition {
+        VkImage image;
+        VkImageLayout from;
+        VkImageLayout to;
+    };
+    void transition_many(VkCommandBuffer commands, const std::vector<Transition> &list) {
+        static const bool separate = portablekit::env("NO_BATCHED_BARRIERS") != nullptr;
+        if (separate) {
+            for (const Transition &t : list) transition(commands, t.image, t.from, t.to);
+            return;
+        }
+        if (list.empty()) return;
+        static const bool full = portablekit::env("FULL_BARRIERS") != nullptr;
+        std::vector<VkImageMemoryBarrier> barriers;
+        barriers.reserve(list.size());
+        VkPipelineStageFlags source_stages = 0u;
+        VkPipelineStageFlags destination_stages = 0u;
+        for (const Transition &t : list) {
+            const LayoutUse source = full ? LayoutUse{} : layout_use(t.from, false);
+            const LayoutUse destination = full ? LayoutUse{} : layout_use(t.to, true);
+            VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            barrier.oldLayout = t.from;
+            barrier.newLayout = t.to;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = t.image;
+            barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+            barrier.srcAccessMask = source.access;
+            barrier.dstAccessMask = destination.access;
+            barriers.push_back(barrier);
+            source_stages |= source.stages;
+            destination_stages |= destination.stages;
+        }
+        vkCmdPipelineBarrier(commands, source_stages, destination_stages, 0u, 0u, nullptr, 0u, nullptr,
+                             static_cast<std::uint32_t>(barriers.size()), barriers.data());
+    }
     struct LayoutUse {
         VkPipelineStageFlags stages{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
         VkAccessFlags access{VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
@@ -6667,39 +6708,42 @@ void VulkanRenderer::Impl::extract_ahead(std::uint32_t address) {
     if (found == targets.end() || !found->second.initialized) return;
     Target &target = found->second;
     restore_attachment(target);
-    bool source_ready = false;
-    for (Extract &e : extracts) {
-        if (!e.valid || e.target != &target || e.serial == target.draw_serial || e.used_frame + 1u != frames) continue;
-        if (!source_ready) {
-            transition(command_buffer, target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            source_ready = true;
-        }
-        transition(command_buffer, e.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    // The extracts due, then one barrier before their copies and one after
+    // (transition_many()).
+    std::vector<Extract *> due;
+    for (Extract &e : extracts)
+        if (e.valid && e.target == &target && e.serial != target.draw_serial && e.used_frame + 1u == frames)
+            due.push_back(&e);
+    if (due.empty()) return;
+    std::vector<Transition> before{{target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}};
+    std::vector<Transition> after;
+    for (Extract *e : due) {
+        before.push_back({e->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL});
+        after.push_back({e->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+    }
+    after.push_back({target.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+    transition_many(command_buffer, before);
+    for (Extract *e : due) {
         VkImageCopy region{};
         region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
         region.dstSubresource = region.srcSubresource;
-        region.srcOffset = {e.offset.x, e.offset.y, 0};
+        region.srcOffset = {e->offset.x, e->offset.y, 0};
         region.dstOffset = {0, 0, 0};
-        region.extent = {e.extent.width, e.extent.height, 1u};
-        vkCmdCopyImage(command_buffer, target.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e.image,
+        region.extent = {e->extent.width, e->extent.height, 1u};
+        vkCmdCopyImage(command_buffer, target.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e->image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
         perf::count_target_copy();
-        transition(command_buffer, e.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        e.serial = target.draw_serial;
+        e->serial = target.draw_serial;
         // Taken for this frame: no other extract reuses the slot meanwhile.
-        e.used_frame = frames;
+        e->used_frame = frames;
         static const bool trace_passes = portablekit::env("TRACE_PASSES") != nullptr;
         if (trace_passes)
             std::printf("[pass] frame %llu extract ahead from 0x%08x: %ux%u at %d,%d\n",
-                        static_cast<unsigned long long>(frames), address, e.extent.width, e.extent.height, e.offset.x,
-                        e.offset.y);
+                        static_cast<unsigned long long>(frames), address, e->extent.width, e->extent.height,
+                        e->offset.x, e->offset.y);
     }
-    if (source_ready)
-        transition(command_buffer, target.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    transition_many(command_buffer, after);
 }
 
 std::optional<VulkanRenderer::Impl::TargetAlias> VulkanRenderer::Impl::alias_for(const RenderTarget &drawn) {
