@@ -3,6 +3,7 @@
 // list completion callbacks, blocking audio output); the drawing and the
 // mixing themselves live under gpu/ and audio/.
 #include "../profile.hpp"
+#include "../thread_name.hpp"
 #include "hle_common.hpp"
 #include "kernel/stall_watchdog.hpp"
 #include "kernel/fast_loading.hpp"
@@ -251,6 +252,7 @@ bool ge_calls_traced() {
 constexpr double kSlowListMs = 30.0;
 
 void list_worker_main() {
+    portablekit::name_this_thread("pk-lists");
     tls_list_worker = true;
     ListWorker &worker = list_worker();
     std::unique_lock lock(worker.mutex);

@@ -1,4 +1,5 @@
 #include "../profile.hpp"
+#include "../thread_name.hpp"
 #include "portablekit_build_label.hpp"
 #include "ui/input_script.hpp"
 #include "vulkan_renderer.hpp"
@@ -805,6 +806,7 @@ private:
         finished_.notify_all();
     }
     void work() {
+        portablekit::name_this_thread("pk-texdecode");
         std::unique_lock<std::mutex> guard(lock_);
         for (;;) {
             wake_.wait(guard, [this] { return stopping_ || !queue_.empty(); });
@@ -2792,7 +2794,10 @@ void PreparedDraw::run() {
 void VulkanRenderer::Impl::start_render_thread() {
     if (render.thread.joinable()) return;
     render.stop = false;
-    render.thread = std::thread([this] { render_main(); });
+    render.thread = std::thread([this] {
+        portablekit::name_this_thread("pk-render");
+        render_main();
+    });
     std::cout << "[render] render thread on (" << portablekit::env_name("RENDER_THREAD") << "=0 turns it off)"
               << std::endl;
 }
@@ -2876,6 +2881,7 @@ std::uint64_t VulkanRenderer::Impl::submit_later(std::function<void()> job) {
     if (!submitter.thread.joinable()) {
         submitter.stop = false;
         submitter.thread = std::thread([this] {
+            portablekit::name_this_thread("pk-submit");
             perf::mark_render_thread();
             std::unique_lock held(submitter.mutex);
             for (;;) {
