@@ -3699,7 +3699,18 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
         const char *why = nullptr;
         // The variable's real name, kept alive for as long as why may point at it.
         static const std::string turned_off = "turned off (" + portablekit::env_name("NO_GPU_TIMESTAMPS") + ")";
+        // Imagination's PowerVR driver (a TrimUI Smart Pro's GE8300, Vulkan
+        // 1.3.225) leaks kernel memory for every timestamp query: about
+        // 330 KB a second at 30 fps, which used up the device's free memory
+        // in some 15 minutes and froze it. Off there unless
+        // <prefix>_GPU_TIMESTAMPS=1 asks for them (a short measuring run).
+        constexpr std::uint32_t kImaginationVendor = 0x1010u;
+        static const std::string leaks =
+            "Imagination's driver leaks kernel memory with them (" + portablekit::env_name("GPU_TIMESTAMPS") +
+            "=1 turns them on)";
         if (portablekit::env("NO_GPU_TIMESTAMPS") != nullptr) why = turned_off.c_str();
+        else if (timer_properties.vendorID == kImaginationVendor && !portablekit::env_set("GPU_TIMESTAMPS"))
+            why = leaks.c_str();
         else if (valid_bits == 0u) why = "the graphics queue has no timestamps";
         else if (!(period > 0.0f)) why = "the device reports no timestamp period";
         if (why == nullptr) {
