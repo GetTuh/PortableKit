@@ -40,7 +40,18 @@ class CorpusRuntime;
 class AotFastView;
 
 using CorpusFunction = void (*)(CorpusRuntime &, AllegrexContext &);
-using CorpusEntryFunction = void (*)(CorpusRuntime &, AllegrexContext &, std::uint16_t, AotFastView &);
+// The calling convention of a generated unit's entry function.
+// PSPRECOMP_AOT_PRESERVE_NONE (clang, x86-64 and arm64): the entry saves no
+// registers of its caller. A unit is one large function that uses every
+// register, so each guest call into another unit used to save and restore
+// all the callee-saved ones; the caller, generated code that keeps its
+// guest state in AllegrexContext, has little live across such a call.
+#if defined(PSPRECOMP_AOT_PRESERVE_NONE) && defined(__clang__)
+#define PSPRECOMP_ENTRY_CC __attribute__((preserve_none))
+#else
+#define PSPRECOMP_ENTRY_CC
+#endif
+using CorpusEntryFunction = PSPRECOMP_ENTRY_CC void (*)(CorpusRuntime &, AllegrexContext &, std::uint16_t, AotFastView &);
 
 // Identifies the PSP execution context that entered a host import wrapper.
 // A kernel HLE call may schedule a different thread while the wrapper is still

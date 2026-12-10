@@ -67,6 +67,8 @@ option(PSPRECOMP_AOT_COLD_SLOW_PATHS
     "Out-of-line, register-preserving slow paths for AOT guest memory accesses (clang)" OFF)
 option(PSPRECOMP_AOT_MEMORY_WINDOW
     "Guest memory as one host window laid out like the PSP's: AOT loads and stores without a compare or a call (Linux)" OFF)
+option(PSPRECOMP_AOT_PRESERVE_NONE
+    "Generated units' entry functions save no registers of their callers (clang preserve_none); regenerate the code after the generator change that emits PSPRECOMP_ENTRY_CC" OFF)
 option(PSPRECOMP_AOT_PRODUCTION_FASTPATHS
     "Compile out AOT chain diagnostic/counter branches for production builds" OFF)
 set(PSPRECOMP_MSVC_CGTHREADS "0" CACHE STRING
@@ -103,6 +105,9 @@ if(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
 endif()
 if(PSPRECOMP_AOT_MEMORY_WINDOW)
     add_compile_definitions(PSPRECOMP_AOT_MEMORY_WINDOW=1)
+endif()
+if(PSPRECOMP_AOT_PRESERVE_NONE)
+    add_compile_definitions(PSPRECOMP_AOT_PRESERVE_NONE=1)
 endif()
 if(PSPRECOMP_AOT_PRODUCTION_FASTPATHS)
     add_compile_definitions(PSPRECOMP_AOT_PRODUCTION_FASTPATHS=1)

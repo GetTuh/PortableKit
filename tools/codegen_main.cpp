@@ -1076,7 +1076,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
         }
         body << "\n};\n";
 
-        body << "void " << cpp_name << "_entry(CorpusRuntime &rt, AllegrexContext &ctx, std::uint16_t direct_entry_id, AotFastView &aot_shared) {\n"
+        body << "PSPRECOMP_ENTRY_CC void " << cpp_name << "_entry(CorpusRuntime &rt, AllegrexContext &ctx, std::uint16_t direct_entry_id, AotFastView &aot_shared) {\n"
              // A copy whose address never escapes: guest stores go through a
              // byte pointer that may alias anything, so read through the
              // shared reference the RAM pointer and limits would be reloaded
@@ -1121,7 +1121,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
              << "    }\n"
              << "    }\n";
     } else {
-        body << "void " << cpp_name << "_entry(CorpusRuntime &rt, AllegrexContext &ctx, std::uint16_t direct_entry_id, AotFastView &aot_shared) {\n"
+        body << "PSPRECOMP_ENTRY_CC void " << cpp_name << "_entry(CorpusRuntime &rt, AllegrexContext &ctx, std::uint16_t direct_entry_id, AotFastView &aot_shared) {\n"
              // A copy whose address never escapes: guest stores go through a
              // byte pointer that may alias anything, so read through the
              // shared reference the RAM pointer and limits would be reloaded
@@ -1846,7 +1846,7 @@ int generate_auto(const std::filesystem::path &elf_path,
     for (const auto &unit : units) {
         units_header << "void " << generated_unit_cpp_name(unit.bucket)
                      << "(CorpusRuntime &, AllegrexContext &);\n";
-        units_header << "void " << generated_unit_cpp_entry_name(unit.bucket)
+        units_header << "PSPRECOMP_ENTRY_CC void " << generated_unit_cpp_entry_name(unit.bucket)
                      << "(CorpusRuntime &, AllegrexContext &, std::uint16_t, AotFastView &);\n";
     }
     units_header << "} // namespace psprecomp\n";
