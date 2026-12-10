@@ -181,6 +181,10 @@ constexpr Entry kPortuguese[] = {
     {"Frame skip", "Pular quadros"},
     {"Limit to 30 fps", "Limitar a 30 fps"},
     {"Limit to 30 fps is on", "Limite de 30 fps ligado"},
+    {"Holds the game to 30 frames a second, evenly paced: it keeps its full speed, and a device that cannot hold "
+     "60 shows a steady picture.",
+     "Mantém o jogo em 30 quadros por segundo, em ritmo regular: o jogo mantém a velocidade normal, e um aparelho "
+     "que não segura 60 mostra uma imagem estável."},
     {"Draws every other frame: the game keeps its full speed and the picture shows 30 frames a second, with half "
      "the drawing work. For devices that cannot hold 60.",
      "Desenha um quadro sim, outro não: o jogo mantém a velocidade normal e a imagem mostra 30 quadros por segundo, "

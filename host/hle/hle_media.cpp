@@ -1026,10 +1026,24 @@ void register_display_ctrl(HleRegistrar &hle) {
         static std::uint64_t flipped_vblank = ~0ull;
         const std::uint64_t vblank = kernel().vblank_count();
         const bool again = flipped_vblank == vblank;
-        flipped_vblank = again ? vblank + 1u : vblank;
-        if (limit && again) {
+        // The vblank at which the game goes on after this flip.
+        std::uint64_t release = limit && again ? vblank + 1u : vblank;
+        // Limit to 30 fps, for a game that steps by the time a frame took
+        // (GameProfile::half_rate_holds_flips): two vblanks or more between
+        // the moments the game goes on. A frame that took longer waits for
+        // nothing.
+        static std::uint64_t released_vblank = 0u;
+        static const bool holds = portablekit::game().half_rate_holds_flips;
+        const settings::Settings &player = settings::current();
+        if (holds && player.half_rate && !player.unthrottled)
+            release = std::max(release, released_vblank + 2u);
+        released_vblank = release;
+        flipped_vblank = std::max(again ? vblank + 1u : vblank, release);
+        if (release > vblank) {
             WaitState wait{};
             wait.type = WaitType::VBlank;
+            // Kernel::on_vblank counts a wait for several vblanks down.
+            wait.object = static_cast<SceUID>(release - vblank);
             kernel().block(ctx, wait, 0u);
             return;
         }

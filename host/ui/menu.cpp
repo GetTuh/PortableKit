@@ -540,10 +540,13 @@ void Menu::video() {
     // Only for a game that draws 60 frames a second: one made for 30 is
     // there already.
     if (gpu::pacing::game_rate() > 50.0) {
-        if (choice_row("Limit to 30 fps", s.half_rate ? "On" : "Off",
-                       options_for("video.half_rate",
-                                   "Draws every other frame: the game keeps its full speed and the picture shows 30 "
-                                   "frames a second, with half the drawing work. For devices that cannot hold 60."))) {
+        const char *const what =
+            portablekit::game().half_rate_holds_flips
+                ? "Holds the game to 30 frames a second, evenly paced: it keeps its full speed, and a device that "
+                  "cannot hold 60 shows a steady picture."
+                : "Draws every other frame: the game keeps its full speed and the picture shows 30 "
+                  "frames a second, with half the drawing work. For devices that cannot hold 60.";
+        if (choice_row("Limit to 30 fps", s.half_rate ? "On" : "Off", options_for("video.half_rate", what))) {
             s.half_rate = !s.half_rate;
             settings::save();
         }

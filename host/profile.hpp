@@ -316,6 +316,13 @@ struct GameProfile {
     // vblank, so the game flips at most once a vblank, as it can on a PSP.
     // <prefix>_FLIP_UNLIMITED turns it off.
     bool flips_wait_for_vblank = false;
+    // A game that steps its world by the time each frame took (its speed
+    // holds at any frame rate). For such a game Limit to 30 fps holds each
+    // flip until two vblanks have passed since the last one let the game go
+    // on: 30 frames a second, evenly paced, whatever rate it reaches by
+    // itself. Off, Limit to 30 fps only skips drawing every other frame while
+    // the game makes 60, which keeps a game that steps by the frame at speed.
+    bool half_rate_holds_flips = false;
     // Whether the shown frame is copied back into guest VRAM every flip, for a
     // game that reads its own picture with the CPU (a pause screen built from
     // the last frame). False saves that copy for a game known not to.

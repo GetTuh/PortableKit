@@ -4048,9 +4048,32 @@ bool VulkanRenderer::Impl::create_swapchain(std::string &error) {
     swapchain_info.clipped = VK_TRUE;
     swapchain_info.oldSwapchain = old_swapchain;
     VkSwapchainKHR created{};
-    const VkResult result = vkCreateSwapchainKHR(device, &swapchain_info, nullptr, &created);
+    VkResult result = vkCreateSwapchainKHR(device, &swapchain_info, nullptr, &created);
     if (old_swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(device, old_swapchain, nullptr);
     swapchain = VK_NULL_HANDLE;
+    // A driver may refuse a new swapchain while the one it replaces still
+    // holds the display: the TrimUI Smart Pro's PowerVR driver, drawing
+    // through VK_KHR_display, answers VK_ERROR_OUT_OF_DEVICE_MEMORY. Again
+    // with the old one gone.
+    if (result != VK_SUCCESS && old_swapchain != VK_NULL_HANDLE) {
+        swapchain_info.oldSwapchain = VK_NULL_HANDLE;
+        result = vkCreateSwapchainKHR(device, &swapchain_info, nullptr, &created);
+    }
+    // A mode the surface lists but the driver will not build is dropped (the
+    // menu stops offering it) for FIFO, which every surface supports.
+    // Retrying the same mode every frame would leave the game frozen.
+    if (result != VK_SUCCESS && present_mode != VK_PRESENT_MODE_FIFO_KHR) {
+        std::cerr << "[render] cannot build a swapchain with " << present_mode_name(present_mode) << " (VkResult "
+                  << static_cast<int>(result) << "); using FIFO\n";
+        present_modes.erase(std::remove(present_modes.begin(), present_modes.end(), present_mode),
+                            present_modes.end());
+        present_mode = VK_PRESENT_MODE_FIFO_KHR;
+        image_count = std::max(capabilities.minImageCount, 2u);
+        if (capabilities.maxImageCount != 0u) image_count = std::min(image_count, capabilities.maxImageCount);
+        swapchain_info.presentMode = present_mode;
+        swapchain_info.minImageCount = image_count;
+        result = vkCreateSwapchainKHR(device, &swapchain_info, nullptr, &created);
+    }
     if (!check(result, "vkCreateSwapchainKHR", error)) return false;
     swapchain = created;
     swapchain_min_images = image_count;
