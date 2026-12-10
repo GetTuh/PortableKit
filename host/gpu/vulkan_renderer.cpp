@@ -115,12 +115,12 @@ void report_frame_space_full(const char *what) {
 }
 constexpr std::size_t kMaxCachedTextures = 1024u;
 // Descriptor sets for sampling render targets as textures: two per target
-// for its copy and two for the target itself (with its alpha, and with alpha
-// forced to one for 5650 textures), and two per extract
-// (framebuffer_extract()), of which there are at most kMaxFramebufferExtracts:
-// shadows and other effects, a few a frame.
+// for its copy, two for the target itself and two for the target in a
+// feedback loop (with its alpha, and with alpha forced to one for 5650
+// textures), and two per extract (framebuffer_extract()), of which there are
+// at most kMaxFramebufferExtracts: shadows and other effects, a few a frame.
 constexpr std::size_t kMaxFramebufferExtracts = 32u;
-constexpr std::size_t kMaxFramebufferTextureSets = 128u + 2u * kMaxFramebufferExtracts;
+constexpr std::size_t kMaxFramebufferTextureSets = 192u + 2u * kMaxFramebufferExtracts;
 // GPU timestamps: a pair around each command buffer a frame submits. A frame
 // normally submits one; each GE block transfer that reads a framebuffer back
 // splits it once more.
@@ -322,6 +322,9 @@ struct PipelineKey {
     std::uint32_t stencil_reference{};
     std::uint32_t stencil_compare_mask{};
     std::uint32_t stencil_write_mask{};
+    // For a pass whose colour attachment the draws also sample
+    // (VK_EXT_attachment_feedback_loop_layout).
+    bool feedback_loop{};
 
     auto operator<=>(const PipelineKey &) const = default;
 };
@@ -1377,6 +1380,14 @@ struct VulkanRenderer::Impl {
         VkImageView direct_opaque_view{};
         std::array<VkDescriptorSet, 2> direct_descriptors{};
         bool sampled_direct{};
+        // The target sampled by draws into itself (a bloom chain in one
+        // buffer) through a feedback loop instead of a copy (sample_in_loop()).
+        // While loop_layout, its colour is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL
+        // and its passes begin with the loop render passes; loop_serial is
+        // draw_serial when its writes were last made visible to sampling.
+        std::array<VkDescriptorSet, 2> loop_descriptors{};
+        bool loop_layout{};
+        std::uint64_t loop_serial{};
         // The part of the target the game draws into: the union of its draws'
         // scissors this frame (area_frame, of frame area_frame_number) and in
         // the frame it was drawn before (area_hint). A pass covers that much,
@@ -1574,6 +1585,13 @@ struct VulkanRenderer::Impl {
     // loaded nor stored. Indexed by whether colour is loaded (0) or not (1).
     // <prefix>_NO_DEPTHLESS_PASSES uses the ordinary ones.
     std::array<VkRenderPass, 2> depthless_passes{};
+    // The same passes with the colour attachment in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL,
+    // when the device has VK_EXT_attachment_feedback_loop_layout (feedback_loops).
+    VkRenderPass loop_render_pass{};
+    std::array<VkRenderPass, 4> loop_discard_passes{};
+    std::array<VkRenderPass, 2> loop_depthless_passes{};
+    bool feedback_loops{};
+    bool pass_feedback{};  // the pass in progress is one of those
     bool pass_depthless{};
     // The render area of the pass in progress, what its first draw found it
     // could skip loading, and whether a draw has been recorded in it yet.
@@ -2299,6 +2317,13 @@ struct VulkanRenderer::Impl {
         case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
             return {VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     destination ? VkAccessFlags{VK_ACCESS_SHADER_READ_BIT} : 0u};
+#if defined(VK_EXT_attachment_feedback_loop_layout)
+        case VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT:
+            // Drawn into and sampled by the passes that follow.
+            if (!destination) return {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+            return {VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+#endif
         default:
             break;
         }
@@ -2433,12 +2458,28 @@ struct VulkanRenderer::Impl {
     VkDescriptorSet sample_directly(Target &target, bool opaque);
     // Back to COLOR_ATTACHMENT_OPTIMAL, the layout everything else expects, if
     // a draw sampled it directly; outside a render pass.
-    void restore_attachment(Target &target) {
-        if (!target.sampled_direct) return;
-        transition(command_buffer, target.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        target.sampled_direct = false;
+    // A target in a feedback loop goes back too, unless keep_loop (a pass
+    // beginning on it, which takes the loop render pass instead).
+    void restore_attachment(Target &target, bool keep_loop = false) {
+        if (target.sampled_direct) {
+            transition(command_buffer, target.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            target.sampled_direct = false;
+        }
+#if defined(VK_EXT_attachment_feedback_loop_layout)
+        if (target.loop_layout && !keep_loop) {
+            transition(command_buffer, target.color, VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            target.loop_layout = false;
+        }
+#endif
     }
+    // A draw into `target` that samples it: through a feedback loop, no copy.
+    // On a PowerVR GE8300 that saves about 0.4 ms of GPU time a time (twelve
+    // passes in a chain: 12 ms with copies, 6.7 ms with the loop).
+    // <prefix>_NO_FEEDBACK_LOOPS=1 copies as before. Only for targets without
+    // depth (bloom chains), so a scene's pass keeps its usual pipelines.
+    VkDescriptorSet sample_in_loop(Target &target, std::uint32_t address, bool opaque);
     void restore_attachments() {
         for (auto &[address, target] : targets) restore_attachment(target);
     }
@@ -2446,7 +2487,8 @@ struct VulkanRenderer::Impl {
     // they are; any other end (a frame's submit or present, a read back, an
     // upload, the interface) puts every one back first.
     [[nodiscard]] static bool pass_ends_in_draw(const char *why) {
-        for (const char *in_draw : {"a framebuffer sampled", "a framebuffer sampled directly", "a framebuffer extracted",
+        for (const char *in_draw : {"a framebuffer sampled", "a framebuffer sampled directly",
+                                    "a framebuffer sampled in a loop", "a framebuffer extracted",
                                     "no pass or another target", "depth needed", "area grows"})
             if (std::strcmp(why, in_draw) == 0) return true;
         return false;
@@ -3247,6 +3289,38 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
     std::cout << "[render] robust buffer access " << (enabled_features.robustBufferAccess ? "on" : "off") << "\n";
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     device_info.pEnabledFeatures = &enabled_features;
+#if defined(VK_EXT_attachment_feedback_loop_layout)
+    // Feedback loops (sample_in_loop()), where the device has them.
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT loop_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
+    {
+        VkPhysicalDeviceProperties device_properties{};
+        vkGetPhysicalDeviceProperties(impl.physical_device, &device_properties);
+        bool listed = false;
+        for (const VkExtensionProperties &extension : device_extensions)
+            listed = listed || std::strcmp(extension.extensionName, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) == 0;
+        if (listed && device_properties.apiVersion >= VK_API_VERSION_1_1 &&
+            portablekit::env("NO_FEEDBACK_LOOPS") == nullptr) {
+            // Through the instance: an older loader (the TrimUI Smart Pro's)
+            // does not export the Vulkan 1.1 entry point itself.
+            auto get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                vkGetInstanceProcAddr(impl.instance, "vkGetPhysicalDeviceFeatures2"));
+            if (get_features2 == nullptr)
+                get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                    vkGetInstanceProcAddr(impl.instance, "vkGetPhysicalDeviceFeatures2KHR"));
+            VkPhysicalDeviceFeatures2 features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            features2.pNext = &loop_features;
+            if (get_features2 != nullptr) get_features2(impl.physical_device, &features2);
+            if (get_features2 != nullptr && loop_features.attachmentFeedbackLoopLayout == VK_TRUE) {
+                loop_features.pNext = nullptr;
+                device_info.pNext = &loop_features;
+                enabled_device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+                impl.feedback_loops = true;
+            }
+        }
+    }
+    std::cout << "[render] feedback loops " << (impl.feedback_loops ? "on" : "off") << "\n";
+#endif
     device_info.queueCreateInfoCount = 1u;
     device_info.pQueueCreateInfos = &queue_info;
     device_info.enabledExtensionCount = static_cast<std::uint32_t>(enabled_device_extensions.size());
@@ -3368,6 +3442,42 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
                 impl.depthless_passes[variant] = VK_NULL_HANDLE;
         }
     }
+#if defined(VK_EXT_attachment_feedback_loop_layout)
+    // The same passes with the colour attachment in a feedback loop.
+    if (impl.feedback_loops) {
+        std::array<VkAttachmentDescription, 2> looped = attachments;
+        looped[0].initialLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+        looped[0].finalLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+        color_reference.layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+        VkRenderPassCreateInfo loop_info = render_pass_info;
+        loop_info.pAttachments = looped.data();
+        bool made = vkCreateRenderPass(impl.device, &loop_info, nullptr, &impl.loop_render_pass) == VK_SUCCESS;
+        for (std::uint32_t variant = 1u; made && variant < 4u; ++variant) {
+            if (impl.discard_passes[variant] == VK_NULL_HANDLE) continue;
+            std::array<VkAttachmentDescription, 2> skipped = looped;
+            if ((variant & 1u) != 0u) skipped[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            if ((variant & 2u) != 0u) skipped[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            VkRenderPassCreateInfo variant_info = loop_info;
+            variant_info.pAttachments = skipped.data();
+            made = vkCreateRenderPass(impl.device, &variant_info, nullptr, &impl.loop_discard_passes[variant]) == VK_SUCCESS;
+        }
+        for (std::uint32_t variant = 0u; made && variant < 2u; ++variant) {
+            if (impl.depthless_passes[variant] == VK_NULL_HANDLE) continue;
+            std::array<VkAttachmentDescription, 2> depthless = looped;
+            if (variant == 1u) depthless[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            depthless[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            depthless[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            VkRenderPassCreateInfo variant_info = loop_info;
+            variant_info.pAttachments = depthless.data();
+            made = vkCreateRenderPass(impl.device, &variant_info, nullptr, &impl.loop_depthless_passes[variant]) == VK_SUCCESS;
+        }
+        color_reference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        if (!made) {
+            std::cout << "[render] cannot make the feedback loop render passes: feedback loops off\n";
+            impl.feedback_loops = false;
+        }
+    }
+#endif
 
     // Shaders, descriptors and pipeline layout.
     const auto create_shader = [&](const std::uint32_t *code, std::size_t size, VkShaderModule &module) {
@@ -5025,6 +5135,8 @@ void VulkanRenderer::Impl::destroy_target(Target &target) {
         if (descriptor != VK_NULL_HANDLE) vkFreeDescriptorSets(device, descriptor_pool, 1u, &descriptor);
     for (VkDescriptorSet &descriptor : target.direct_descriptors)
         if (descriptor != VK_NULL_HANDLE) vkFreeDescriptorSets(device, descriptor_pool, 1u, &descriptor);
+    for (VkDescriptorSet &descriptor : target.loop_descriptors)
+        if (descriptor != VK_NULL_HANDLE) vkFreeDescriptorSets(device, descriptor_pool, 1u, &descriptor);
     vkDestroyImageView(device, target.direct_opaque_view, nullptr);
     vkDestroyImageView(device, target.copy_opaque_view, nullptr);
     vkDestroyImageView(device, target.copy_view, nullptr);
@@ -5080,7 +5192,11 @@ bool VulkanRenderer::Impl::create_target(Target &target, std::string &error) {
     if (!create_image(target_extent.width, target_extent.height, VK_FORMAT_R8G8B8A8_UNORM,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                          (direct_sampling() ? VK_IMAGE_USAGE_SAMPLED_BIT : VkImageUsageFlags{}),
+                          (direct_sampling() || feedback_loops ? VK_IMAGE_USAGE_SAMPLED_BIT : VkImageUsageFlags{}) |
+#if defined(VK_EXT_attachment_feedback_loop_layout)
+                          (feedback_loops ? VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : VkImageUsageFlags{}) |
+#endif
+                          VkImageUsageFlags{},
                       target.color,
                       target.color_memory, target.color_view, VK_IMAGE_ASPECT_COLOR_BIT, error))
         return false;
@@ -5162,7 +5278,7 @@ void VulkanRenderer::Impl::begin_pass(std::uint32_t address, std::uint32_t overw
     std::string error;
     Target *target = target_for(address, error);
     if (target == nullptr) return;
-    restore_attachment(*target);
+    restore_attachment(*target, true);
     if (!target->initialized) {
         // Attachments are loaded, not cleared, so a new target starts undefined:
         // move it into the layouts the render pass expects once. Its colour
@@ -5205,6 +5321,11 @@ void VulkanRenderer::Impl::begin_pass(std::uint32_t address, std::uint32_t overw
     pass.renderPass = discard_passes[overwritten & 3u] != VK_NULL_HANDLE ? discard_passes[overwritten & 3u] : render_pass;
     pass_depthless = !target->depth_written && depthless_passes[overwritten & 1u] != VK_NULL_HANDLE;
     if (pass_depthless) pass.renderPass = depthless_passes[overwritten & 1u];
+    pass_feedback = target->loop_layout;
+    if (pass_feedback)
+        pass.renderPass = pass_depthless ? loop_depthless_passes[overwritten & 1u]
+                          : loop_discard_passes[overwritten & 3u] != VK_NULL_HANDLE ? loop_discard_passes[overwritten & 3u]
+                                                                                   : loop_render_pass;
     // What the target is known to be drawn in; the whole of it for a target
     // never drawn before. <prefix>_NO_PASS_AREA always takes the whole.
     static const bool no_pass_area = portablekit::env("NO_PASS_AREA") != nullptr;
@@ -6195,8 +6316,12 @@ VkDescriptorSet VulkanRenderer::Impl::framebuffer_descriptor(const FramebufferTe
     // frames are interpolated: those replay draws later, when the target
     // may hold something else.
     const auto drawn = targets.find(drawing_into);
-    if (direct_sampling() && !interpolating && (drawn == targets.end() || &drawn->second != &target))
+    const bool itself = drawn != targets.end() && &drawn->second == &target;
+    if (direct_sampling() && !interpolating && !itself)
         if (const VkDescriptorSet direct = sample_directly(target, opaque); direct != VK_NULL_HANDLE) return direct;
+    if (feedback_loops && !interpolating && itself && !target.depth_written)
+        if (const VkDescriptorSet loop = sample_in_loop(target, drawing_into, opaque); loop != VK_NULL_HANDLE)
+            return loop;
     if (target.copy == VK_NULL_HANDLE) {
         std::string error;
         if (!create_image(target_extent.width, target_extent.height, VK_FORMAT_R8G8B8A8_UNORM,
@@ -6334,6 +6459,7 @@ VkDescriptorSet VulkanRenderer::Impl::sample_directly(Target &target, bool opaqu
     if (!target.sampled_direct) {
         // A layout change is recorded between render passes.
         end_pass("a framebuffer sampled directly");
+        restore_attachment(target);
         transition(command_buffer, target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         target.sampled_direct = true;
@@ -6343,6 +6469,71 @@ VkDescriptorSet VulkanRenderer::Impl::sample_directly(Target &target, bool opaqu
                         target_address(target));
     }
     return target.direct_descriptors[opaque ? 1u : 0u];
+}
+
+VkDescriptorSet VulkanRenderer::Impl::sample_in_loop(Target &target, std::uint32_t address, bool opaque) {
+#if defined(VK_EXT_attachment_feedback_loop_layout)
+    if (target.loop_descriptors[0] == VK_NULL_HANDLE) {
+        if (target.direct_opaque_view == VK_NULL_HANDLE) {
+            VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            view_info.image = target.color;
+            view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+            view_info.components.a = VK_COMPONENT_SWIZZLE_ONE;
+            view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+            if (vkCreateImageView(device, &view_info, nullptr, &target.direct_opaque_view) != VK_SUCCESS) {
+                target.direct_opaque_view = VK_NULL_HANDLE;
+                return VK_NULL_HANDLE;
+            }
+        }
+        std::array<VkDescriptorSet, 2> sets{};
+        for (std::size_t i = 0; i < sets.size(); ++i) {
+            VkDescriptorSetAllocateInfo descriptor_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            descriptor_info.descriptorPool = descriptor_pool;
+            descriptor_info.descriptorSetCount = 1u;
+            descriptor_info.pSetLayouts = &descriptor_layout;
+            if (vkAllocateDescriptorSets(device, &descriptor_info, &sets[i]) != VK_SUCCESS) {
+                if (i == 1u) vkFreeDescriptorSets(device, descriptor_pool, 1u, &sets[0]);
+                return VK_NULL_HANDLE;
+            }
+            VkDescriptorImageInfo image_info{framebuffer_sampler(), i == 0u ? target.color_view : target.direct_opaque_view,
+                                             VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT};
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = sets[i];
+            write.descriptorCount = 1u;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &image_info;
+            vkUpdateDescriptorSets(device, 1u, &write, 0u, nullptr);
+        }
+        target.loop_descriptors = sets;
+    }
+    // Everything drawn into the target so far must be visible to the draw:
+    // unless the pass in progress is the target's loop pass and nothing has
+    // been drawn since the last barrier, the pass ends and a barrier follows,
+    // as a copy did (without the copy).
+    const bool current = pass_active && pass_feedback && current_target == address &&
+                         target.loop_serial == target.draw_serial;
+    if (!current) {
+        end_pass("a framebuffer sampled in a loop");
+        if (target.sampled_direct) restore_attachment(target, true);
+        transition(command_buffer, target.color,
+                   target.loop_layout ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                   VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT);
+        target.loop_layout = true;
+        target.loop_serial = target.draw_serial;
+        static const bool trace_passes = portablekit::env("TRACE_PASSES") != nullptr;
+        if (trace_passes)
+            std::printf("[pass] frame %llu sample 0x%08x in a loop\n", static_cast<unsigned long long>(frames),
+                        address);
+    }
+    return target.loop_descriptors[opaque ? 1u : 0u];
+#else
+    (void)target;
+    (void)address;
+    (void)opaque;
+    return VK_NULL_HANDLE;
+#endif
 }
 
 VkDescriptorSet VulkanRenderer::Impl::framebuffer_extract(const FramebufferTexture &source, std::uint32_t width,
@@ -6651,12 +6842,12 @@ void VulkanRenderer::Impl::save_pipeline_cache() {
 namespace {
 
 constexpr std::uint32_t kPipelineKeysMagic = 0x4B504B59u;  // "YKPK"
-constexpr std::uint32_t kPipelineKeysVersion = 4u;
+constexpr std::uint32_t kPipelineKeysVersion = 5u;
 constexpr std::uint32_t kPipelineKeyWords = 16u;
 constexpr std::uint32_t kMaxPipelineKeys = 4096u;
 
 std::array<std::uint32_t, kPipelineKeyWords> key_words(const PipelineKey &key) {
-    return {key.blend ? 1u : 0u, key.source_factor,  key.destination_factor, key.equation,
+    return {(key.blend ? 1u : 0u) | (key.feedback_loop ? 2u : 0u), key.source_factor,  key.destination_factor, key.equation,
             key.depth_test ? 1u : 0u, key.depth_write ? 1u : 0u, key.depth_function, key.cull ? 1u : 0u,
             key.cull_clockwise ? 1u : 0u, key.color_mask, key.alpha_test ? 1u : 0u, key.raw ? 1u : 0u,
             (key.stencil ? 1u : 0u) | key.stencil_function << 1u | key.stencil_fail << 4u |
@@ -6667,7 +6858,8 @@ std::array<std::uint32_t, kPipelineKeyWords> key_words(const PipelineKey &key) {
 
 PipelineKey key_from(const std::array<std::uint32_t, kPipelineKeyWords> &words) {
     PipelineKey key{};
-    key.blend = words[0] != 0u;
+    key.blend = (words[0] & 1u) != 0u;
+    key.feedback_loop = (words[0] & 2u) != 0u;
     key.source_factor = words[1];
     key.destination_factor = words[2];
     key.equation = words[3];
@@ -6948,6 +7140,9 @@ VkPipeline VulkanRenderer::Impl::create_pipeline(const PipelineKey &key) const {
     info.pDynamicState = &dynamic_state;
     info.layout = pipeline_layout;
     info.renderPass = render_pass;
+#if defined(VK_EXT_attachment_feedback_loop_layout)
+    if (key.feedback_loop) info.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+#endif
     VkPipeline pipeline{};
     if (vkCreateGraphicsPipelines(device, pipeline_cache, 1u, &info, nullptr, &pipeline) != VK_SUCCESS)
         return VK_NULL_HANDLE;
@@ -8897,6 +9092,10 @@ void VulkanRenderer::draw(const DrawCall &call, const GuestDraw &guest, const Gu
             }
         }
     }
+    if (impl.feedback_loops) {
+        const auto drawn = impl.targets.find(call.target.color_address);
+        key.feedback_loop = drawn != impl.targets.end() && drawn->second.loop_layout;
+    }
     VkPipeline pipeline = impl.pipeline_for(key);
     if (pipeline == VK_NULL_HANDLE) return;
 
@@ -10687,6 +10886,11 @@ void VulkanRenderer::shutdown() {
     if (impl.present_timer != VK_NULL_HANDLE) vkDestroyQueryPool(impl.device, impl.present_timer, nullptr);
     vkDestroyRenderPass(impl.device, impl.render_pass, nullptr);
     for (VkRenderPass pass : impl.depthless_passes)
+        if (pass != VK_NULL_HANDLE) vkDestroyRenderPass(impl.device, pass, nullptr);
+    if (impl.loop_render_pass != VK_NULL_HANDLE) vkDestroyRenderPass(impl.device, impl.loop_render_pass, nullptr);
+    for (VkRenderPass pass : impl.loop_depthless_passes)
+        if (pass != VK_NULL_HANDLE) vkDestroyRenderPass(impl.device, pass, nullptr);
+    for (VkRenderPass pass : impl.loop_discard_passes)
         if (pass != VK_NULL_HANDLE) vkDestroyRenderPass(impl.device, pass, nullptr);
     for (VkRenderPass pass : impl.discard_passes)
         if (pass != VK_NULL_HANDLE) vkDestroyRenderPass(impl.device, pass, nullptr);
