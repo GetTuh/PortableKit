@@ -69,6 +69,8 @@ option(PSPRECOMP_AOT_MEMORY_WINDOW
     "Guest memory as one host window laid out like the PSP's: AOT loads and stores without a compare or a call (Linux)" OFF)
 option(PSPRECOMP_AOT_MIRRORED_WINDOW
     "With PSPRECOMP_AOT_MEMORY_WINDOW: the window covers all 4 GiB of guest addresses (its 512 MiB mirrored), so accesses need no mask (64-bit Linux)" OFF)
+option(PSPRECOMP_AOT_TYPED_GUEST_MEMORY
+    "With PSPRECOMP_AOT_MEMORY_WINDOW: guest memory accesses of types of their own, so the compiler knows they never touch the guest registers (clang or GCC, strict aliasing on)" OFF)
 option(PSPRECOMP_AOT_PRESERVE_NONE
     "Generated units' entry functions save no registers of their callers (clang preserve_none); regenerate the code after the generator change that emits PSPRECOMP_ENTRY_CC" OFF)
 option(PSPRECOMP_AOT_PRODUCTION_FASTPATHS
@@ -107,6 +109,12 @@ if(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
 endif()
 if(PSPRECOMP_AOT_MEMORY_WINDOW)
     add_compile_definitions(PSPRECOMP_AOT_MEMORY_WINDOW=1)
+endif()
+if(PSPRECOMP_AOT_TYPED_GUEST_MEMORY)
+    if(NOT PSPRECOMP_AOT_MEMORY_WINDOW)
+        message(FATAL_ERROR "PSPRECOMP_AOT_TYPED_GUEST_MEMORY needs PSPRECOMP_AOT_MEMORY_WINDOW")
+    endif()
+    add_compile_definitions(PSPRECOMP_AOT_TYPED_GUEST_MEMORY=1)
 endif()
 if(PSPRECOMP_AOT_MIRRORED_WINDOW)
     if(NOT PSPRECOMP_AOT_MEMORY_WINDOW)

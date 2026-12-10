@@ -134,7 +134,7 @@ public:
 
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint8_t aot_load8(std::uint32_t address) const {
 #if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
-        return ram_data_[PSPRECOMP_WINDOW_OFFSET(address)];
+        return window_load<GuestByte>(address);
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit8_) return ram_data_[offset];
@@ -143,7 +143,7 @@ public:
     }
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint16_t aot_load16(std::uint32_t address) const {
 #if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
-        return read_le16(ram_data_ + PSPRECOMP_WINDOW_OFFSET(address));
+        return window_load<GuestHalf>(address);
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit16_) return read_le16(ram_data_ + offset);
@@ -152,7 +152,7 @@ public:
     }
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint32_t aot_load32(std::uint32_t address) const {
 #if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
-        return read_le32(ram_data_ + PSPRECOMP_WINDOW_OFFSET(address));
+        return window_load<GuestWord>(address);
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit32_) return read_le32(ram_data_ + offset);
@@ -167,7 +167,7 @@ public:
             return;
         }
 #endif
-        ram_data_[PSPRECOMP_WINDOW_OFFSET(address)] = value;
+        window_store<GuestByte>(address, value);
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
 #if defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
@@ -189,7 +189,7 @@ public:
             return;
         }
 #endif
-        write_le16(ram_data_ + PSPRECOMP_WINDOW_OFFSET(address), value);
+        window_store<GuestHalf>(address, value);
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
 #if defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
@@ -211,7 +211,7 @@ public:
             return;
         }
 #endif
-        write_le32(ram_data_ + PSPRECOMP_WINDOW_OFFSET(address), value);
+        window_store<GuestWord>(address, value);
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
 #if defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
@@ -256,6 +256,50 @@ public:
     }
 
 private:
+    // Guest memory accesses in the window. With PSPRECOMP_AOT_TYPED_GUEST_MEMORY
+    // a word access is an access of an enum type of its own, which C++'s
+    // aliasing rules keep apart from every other type: the compiler then knows
+    // that a guest store does not change a register in AllegrexContext and
+    // that a guest load does not read one, so it keeps registers in host
+    // registers across guest memory accesses and drops stores to them that a
+    // later one overwrites. Byte and halfword accesses stay byte copies, which
+    // may alias anything: guest code reads a word it stored as halfwords or
+    // bytes and the other way round, and types of their own for those would
+    // let the compiler reorder such pairs (a crash on AArch64 when tried).
+    // Words are 95% of the accesses. Generated code reaches guest memory only
+    // through these, and host code through byte copies or out-of-line calls,
+    // so no access to the same bytes under another type is reordered against
+    // a word access. Guest memory is little-endian, so this is for
+    // little-endian hosts.
+    enum class GuestByte : std::uint8_t {};
+    enum class GuestHalf : std::uint16_t {};
+    enum class GuestWord : std::uint32_t {};
+    template <typename T>
+    [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::underlying_type_t<T> window_load(std::uint32_t address) const {
+        std::uint8_t *const at = ram_data_ + PSPRECOMP_WINDOW_OFFSET(address);
+#if defined(PSPRECOMP_AOT_TYPED_GUEST_MEMORY)
+        static_assert(std::endian::native == std::endian::little);
+        if constexpr (sizeof(T) == 4u) return static_cast<std::underlying_type_t<T>>(*reinterpret_cast<const T *>(at));
+#endif
+        if constexpr (sizeof(T) == 1u) return *at;
+        else if constexpr (sizeof(T) == 2u) return read_le16(at);
+        else return read_le32(at);
+    }
+    template <typename T>
+    PSPRECOMP_CORPUS_FORCEINLINE void window_store(std::uint32_t address, std::underlying_type_t<T> value) const {
+        std::uint8_t *const at = ram_data_ + PSPRECOMP_WINDOW_OFFSET(address);
+#if defined(PSPRECOMP_AOT_TYPED_GUEST_MEMORY)
+        static_assert(std::endian::native == std::endian::little);
+        if constexpr (sizeof(T) == 4u) {
+            *reinterpret_cast<T *>(at) = static_cast<T>(value);
+            return;
+        }
+#endif
+        if constexpr (sizeof(T) == 1u) *at = value;
+        else if constexpr (sizeof(T) == 2u) write_le16(at, value);
+        else write_le32(at, value);
+    }
+
     // The slow paths. With PSPRECOMP_AOT_COLD_SLOW_PATHS they are out-of-line
     // helpers that keep every register but their result (preserve_most), so
     // the inline fast path around each guest access is no longer a call site
