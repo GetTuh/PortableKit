@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace portablekit::gpu {
 
@@ -25,8 +26,9 @@ public:
     // apart; RGBA or BGRA bytes) in the landscape rectangle x, y, w, h of
     // the panel as the player holds it. An overlay of overlay_width x
     // overlay_height RGBA pixels, when given, is laid over its top left.
+    // source_uncached: the pixels are in uncached memory, read once in order.
     void show(const std::uint32_t *pixels, std::uint32_t width, std::uint32_t height, std::uint32_t stride, bool bgra,
-              int x, int y, int w, int h, const std::uint32_t *overlay = nullptr, std::uint32_t overlay_width = 0u,
+              bool source_uncached, int x, int y, int w, int h, const std::uint32_t *overlay = nullptr, std::uint32_t overlay_width = 0u,
               std::uint32_t overlay_height = 0u);
     // Takes the layer away: the normal path shows the screen again.
     void hide();
@@ -50,6 +52,7 @@ private:
     std::uint32_t next_ = 0u;
     bool shown_ = false;
     bool overlay_shown_ = false;
+    std::vector<std::uint32_t> scratch_;
 };
 
 } // namespace portablekit::gpu

@@ -509,7 +509,10 @@ std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture
             for (const std::uint64_t lane : lanes) mix(lane);
             for (; offset < size; ++offset) mix(data[offset]);
         } else {
+            // A word every 256 bytes, each a cache miss: the lines ahead are
+            // asked for so the misses overlap.
             for (std::uint32_t offset = 0; offset < size; offset += 256u) {
+                if (offset + 16u * 256u < size) __builtin_prefetch(data + offset + 16u * 256u);
                 std::uint32_t word{};
                 std::memcpy(&word, data + offset, sizeof(word));
                 mix(word);

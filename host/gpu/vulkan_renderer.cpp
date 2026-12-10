@@ -65,6 +65,10 @@
 
 namespace portablekit::gpu {
 
+// How far ahead of a strided scan of guest memory (a word every 256 bytes) to
+// ask for cache lines: sixteen steps.
+constexpr std::uint32_t kPrefetchAhead = 16u * 256u;
+
 std::string default_window_title() {
     // What the player calls the port, not the executable's name.
     std::string title = portablekit::game().project_name;
@@ -1362,6 +1366,7 @@ struct VulkanRenderer::Impl {
     std::array<Staging, 4> direct_staging{};
     VkExtent2D direct_staging_extent{};
     bool direct_coherent{true};
+    bool direct_cached{};
     struct DirectFrame {
         bool pending{};
         VkFence fence{};
@@ -5547,8 +5552,13 @@ bool VulkanRenderer::Impl::ensure_direct_staging(VkExtent2D extent) {
             if (chosen >= 0) break;
         }
         if (chosen < 0) break;
-        direct_coherent =
-            (memory_properties.memoryTypes[chosen].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
+        const VkMemoryPropertyFlags flags = memory_properties.memoryTypes[chosen].propertyFlags;
+        direct_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
+        direct_cached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u;
+        if (&staging == &direct_staging[0])
+            std::cout << "[display] frames read back through memory type " << chosen
+                      << (direct_cached ? " (host cached" : " (host uncached")
+                      << (direct_coherent ? ", coherent)" : ", not coherent)") << "\n";
         VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocate.allocationSize = requirements.size;
         allocate.memoryTypeIndex = static_cast<std::uint32_t>(chosen);
@@ -5608,7 +5618,7 @@ void VulkanRenderer::Impl::show_direct_pending(bool wait) {
     }
     const perf::Clock::time_point copy_start = perf::Clock::now();
     direct_display->show(static_cast<const std::uint32_t *>(staging.mapped), frame.extent.width, frame.extent.height,
-                         frame.extent.width, false, x, y, w, h, overlay, perf::kOverlayWidth, perf::kOverlayHeight);
+                         frame.extent.width, false, !direct_cached, x, y, w, h, overlay, perf::kOverlayWidth, perf::kOverlayHeight);
     perf::note_stall(perf::Stall::Copy, perf::Clock::now() - copy_start);
 }
 
@@ -6709,7 +6719,11 @@ void VulkanRenderer::Impl::snapshot_guest_words(const GuestMemory &memory, std::
     // each word showed in profiles on a phone once shadow maps and blur
     // buffers inside one target took a snapshot each.
     if (const std::uint8_t *words = memory.raw_pointer(address, bytes)) {
+        // One word every 256 bytes: each is a cache miss, and asking for the
+        // lines ahead lets the misses overlap (a sixth of the display list
+        // thread on a Cortex-A53 without it).
         for (std::uint32_t offset = 0; offset + 4u <= bytes; offset += 256u) {
+            if (offset + kPrefetchAhead < bytes) __builtin_prefetch(words + offset + kPrefetchAhead);
             std::uint32_t word;
             std::memcpy(&word, words + offset, sizeof(word));
             target.guest_words.push_back(word);
@@ -6777,7 +6791,9 @@ VulkanRenderer::Impl::FramebufferTexture VulkanRenderer::Impl::find_framebuffer_
         const std::uint32_t first_address = best_base + static_cast<std::uint32_t>(first) * 256u;
         const std::size_t span = (last - first - 1u) * 256u + 4u;
         if (const std::uint8_t *words = memory.raw_pointer(first_address, span)) {
+            const std::size_t ahead = kPrefetchAhead / 256u * step;
             for (std::size_t i = first; i < last; i += step) {
+                if (i + ahead < last) __builtin_prefetch(words + (i + ahead - first) * 256u);
                 std::uint32_t word;
                 std::memcpy(&word, words + (i - first) * 256u, sizeof(word));
                 if (word != best->guest_words[i]) return {};
