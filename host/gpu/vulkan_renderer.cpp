@@ -6507,9 +6507,14 @@ VkDescriptorSet VulkanRenderer::Impl::sample_directly(Target &target, bool opaqu
     if (!target.sampled_direct) {
         // A layout change is recorded between render passes.
         end_pass("a framebuffer sampled directly");
-        restore_attachment(target);
-        transition(command_buffer, target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        // Straight from a feedback loop's layout, if it is in one: one
+        // barrier, not two.
+        VkImageLayout from = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+#if defined(VK_EXT_attachment_feedback_loop_layout)
+        if (target.loop_layout) from = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+#endif
+        target.loop_layout = false;
+        transition(command_buffer, target.color, from, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         target.sampled_direct = true;
         static const bool trace_passes = portablekit::env("TRACE_PASSES") != nullptr;
         if (trace_passes)
@@ -6707,7 +6712,9 @@ void VulkanRenderer::Impl::extract_ahead(std::uint32_t address) {
     const auto found = targets.find(address);
     if (found == targets.end() || !found->second.initialized) return;
     Target &target = found->second;
-    restore_attachment(target);
+    // A target the coming draw samples directly stays in the layout it is
+    // sampled in; its extracts are made when a draw needs them.
+    if (target.sampled_direct) return;
     // The extracts due, then one barrier before their copies and one after
     // (transition_many()).
     std::vector<Extract *> due;
@@ -6715,6 +6722,7 @@ void VulkanRenderer::Impl::extract_ahead(std::uint32_t address) {
         if (e.valid && e.target == &target && e.serial != target.draw_serial && e.used_frame + 1u == frames)
             due.push_back(&e);
     if (due.empty()) return;
+    restore_attachment(target);
     std::vector<Transition> before{{target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}};
     std::vector<Transition> after;
