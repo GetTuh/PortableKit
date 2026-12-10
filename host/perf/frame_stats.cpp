@@ -19,6 +19,43 @@
 namespace portablekit::perf {
 namespace {
 
+double read_number(const char *path) {
+    std::FILE *file = std::fopen(path, "r");
+    if (file == nullptr) return 0.0;
+    double value = 0.0;
+    if (std::fscanf(file, "%lf", &value) != 1) value = 0.0;
+    std::fclose(file);
+    return value;
+}
+
+// The CPU's clock and temperature, for a handheld that slows down when it
+// heats up. Read once a second; two small sysfs reads.
+void read_sensors(double &mhz, double &celsius) {
+    mhz = 0.0;
+    celsius = 0.0;
+#if defined(__linux__)
+    static const bool off = portablekit::env("PERF_NO_SENSORS") != nullptr;
+    if (off) return;
+    mhz = read_number("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") / 1000.0;
+    // The thermal zone named for the CPU: cpu_thermal_zone on Allwinner
+    // chips, x86_pkg_temp on Intel; found once.
+    static const std::string zone = [] {
+        for (int i = 0; i < 32; ++i) {
+            const std::string base = "/sys/class/thermal/thermal_zone" + std::to_string(i);
+            std::FILE *file = std::fopen((base + "/type").c_str(), "r");
+            if (file == nullptr) break;
+            char type[64] = {};
+            const bool read = std::fgets(type, sizeof(type), file) != nullptr;
+            std::fclose(file);
+            if (read && (std::strstr(type, "cpu") != nullptr || std::strstr(type, "x86_pkg_temp") != nullptr))
+                return base + "/temp";
+        }
+        return std::string();
+    }();
+    if (!zone.empty()) celsius = read_number(zone.c_str()) / 1000.0;
+#endif
+}
+
 // The renderer's own thread, when it has one, counts here too: every change to
 // the statistics holds this lock. Its time is kept apart from the game
 // thread's guest/render/wait split, which is the game thread's own.
@@ -211,6 +248,10 @@ void print(const Summary &s) {
     if (s.render_thread_ms > 0.0 && length > 0 && static_cast<std::size_t>(length) < sizeof(line))
         length += std::snprintf(line + length, sizeof(line) - length, " | rthread %.1f wait %.1f ms",
                                 s.render_thread_ms, s.render_thread_wait_ms);
+    if (s.cpu_mhz > 0.0 && length > 0 && static_cast<std::size_t>(length) < sizeof(line))
+        length += std::snprintf(line + length, sizeof(line) - length, " | cpu %.0f MHz", s.cpu_mhz);
+    if (s.cpu_celsius > 0.0 && length > 0 && static_cast<std::size_t>(length) < sizeof(line))
+        length += std::snprintf(line + length, sizeof(line) - length, " %.1f C", s.cpu_celsius);
     if (alternate().paths != 0u && length > 0 && static_cast<std::size_t>(length) < sizeof(line))
         std::snprintf(line + length, sizeof(line) - length, " | alt %s", alternate().off ? "off" : "on");
     // Flushed per line: the log is read while the game runs, often through a
@@ -566,6 +607,7 @@ void end_frame(std::uint64_t virtual_us, bool presented) {
     ++out.second;
     const double presents = static_cast<double>(s.presents);
     out.fps = presents * 1000.0 / window_ms;
+    read_sensors(out.cpu_mhz, out.cpu_celsius);
     out.game_fps = virtual_ms > 0.0 ? frames * 1000.0 / virtual_ms : 0.0;
     out.speed = virtual_ms / window_ms;
     out.lists = static_cast<double>(s.list_sum) * 1000.0 / window_ms;

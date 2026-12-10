@@ -63,7 +63,7 @@ constexpr Glyph kFont[] = {
 constexpr std::uint32_t kGlyphAdvance = 6u;
 constexpr std::uint32_t kLineAdvance = 9u;
 constexpr std::uint32_t kMargin = 2u;
-constexpr std::uint32_t kGraphTop = kMargin + 4u * kLineAdvance + 1u;
+constexpr std::uint32_t kGraphTop = kMargin + 5u * kLineAdvance + 1u;
 constexpr std::uint32_t kGraphHeight = kOverlayHeight - kGraphTop - kMargin;
 constexpr float kGraphRangeMs = 50.0f;
 
@@ -130,6 +130,13 @@ void draw_overlay(std::uint32_t *pixels) {
         else
             std::snprintf(line, sizeof(line), "%s %uX%u", s.present_mode.c_str(), s.width, s.height);
         draw_text(pixels, kMargin, y += kLineAdvance, line);
+        if (s.cpu_mhz > 0.0 || s.cpu_celsius > 0.0) {
+            if (s.cpu_celsius > 0.0)
+                std::snprintf(line, sizeof(line), "CPU %.0f MHZ %.0f C", s.cpu_mhz, s.cpu_celsius);
+            else
+                std::snprintf(line, sizeof(line), "CPU %.0f MHZ", s.cpu_mhz);
+            draw_text(pixels, kMargin, y += kLineAdvance, line);
+        }
     } else {
         draw_text(pixels, kMargin, y, "MEASURING");
     }

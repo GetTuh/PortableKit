@@ -146,6 +146,10 @@ struct Summary {
     std::uint32_t width{};
     std::uint32_t height{};
     float refresh_hz{};
+    // From Linux sysfs, 0 where it is not there (<prefix>_PERF_NO_SENSORS=1
+    // leaves both out): the first CPU's clock, and the CPU's temperature.
+    double cpu_mhz{};
+    double cpu_celsius{};
     double vertex_mib{};      // the most one frame took of the vertex buffer, 0 when unknown
     double index_mib{};
 };
