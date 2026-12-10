@@ -53,6 +53,24 @@ using CorpusFunction = void (*)(CorpusRuntime &, AllegrexContext &);
 #endif
 using CorpusEntryFunction = PSPRECOMP_ENTRY_CC void (*)(CorpusRuntime &, AllegrexContext &, std::uint16_t, AotFastView &);
 
+// mul.s in generated code. The PSP gives the quiet NaN 0x7FC00000 for
+// infinity times zero. An AArch64 FMUL gives exactly that itself (an invalid
+// operation with no NaN operand returns the default NaN, 0x7FC00000), so
+// there the multiply is all it takes; x86-64 gives 0xFFC00000 and needs the
+// check. Each is one statement, so -ffp-contract=on cannot fuse it with an
+// add. PSPRECOMP_CHECKED_MUL_S keeps the check everywhere.
+#if defined(__aarch64__) && !defined(PSPRECOMP_CHECKED_MUL_S)
+#define PSPRECOMP_MUL_S(d, s, t) (ctx.fpr[d] = ctx.fpr[s] * ctx.fpr[t])
+#else
+#define PSPRECOMP_MUL_S(d, s, t)                                                                        \
+    do {                                                                                                \
+        const float fs = ctx.fpr[s];                                                                    \
+        const float ft = ctx.fpr[t];                                                                    \
+        if ((std::isinf(fs) && ft == 0.0f) || (std::isinf(ft) && fs == 0.0f)) ctx.set_fpr_bits(d, 0x7FC00000u); \
+        else ctx.fpr[d] = fs * ft;                                                                      \
+    } while (0)
+#endif
+
 // Identifies the PSP execution context that entered a host import wrapper.
 // A kernel HLE call may schedule a different thread while the wrapper is still
 // on the native stack.  Checking only ctx.pc is insufficient because the new

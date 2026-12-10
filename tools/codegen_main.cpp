@@ -271,9 +271,8 @@ std::string emit_regular(const psprecomp::DecodedInstruction &d, std::uint32_t p
         out << "    ctx.fpr[" << d.sa << "] = ctx.fpr[" << d.rd << "] - ctx.fpr[" << d.rt << "];\n";
         break;
     case psprecomp::OpcodeKind::MulS:
-        out << "    { const float fs = ctx.fpr[" << d.rd << "]; const float ft = ctx.fpr[" << d.rt << "]; "
-            << "if ((std::isinf(fs) && ft == 0.0f) || (std::isinf(ft) && fs == 0.0f)) ctx.set_fpr_bits(" << d.sa << ", 0x7FC00000u); "
-            << "else ctx.fpr[" << d.sa << "] = fs * ft; }\n";
+        // Infinity times zero is 0x7FC00000 on the PSP: see PSPRECOMP_MUL_S.
+        out << "    PSPRECOMP_MUL_S(" << d.sa << ", " << d.rd << ", " << d.rt << ");\n";
         break;
     case psprecomp::OpcodeKind::DivS:
         out << "    ctx.fpr[" << d.sa << "] = ctx.fpr[" << d.rd << "] / ctx.fpr[" << d.rt << "];\n";
