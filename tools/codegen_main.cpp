@@ -956,9 +956,23 @@ std::string generated_unit_cpp_entry_name(std::uint32_t unit) {
     return generated_unit_cpp_name(unit) + "_entry";
 }
 
+// --function-copies: guest functions called from other units that also get a
+// small C++ function of their own (see generate_auto), by entry address.
+const std::set<std::uint32_t> *g_function_copies = nullptr;
+
+std::string function_copy_cpp_name(std::uint32_t address) {
+    return g_symbol_prefix + "_fn_" + psprecomp::hex32(address).substr(2);
+}
+
 std::string direct_unit_chain_expression(
     std::uint32_t unit, std::uint32_t target,
     const std::map<std::uint32_t, std::uint16_t> *direct_entry_ids) {
+    // A function copy runs from its entry without the unit's dispatcher; it
+    // takes the entry function's arguments and ignores the id.
+    if (g_function_copies != nullptr && g_function_copies->contains(target)) {
+        return "rt.invoke_chained_direct<&" + function_copy_cpp_name(target) + ", " + std::to_string(unit) +
+            "u, 1u, " + psprecomp::hex32(target) + "u>(ctx, &aot_shared)";
+    }
     if (direct_entry_ids != nullptr) {
         const auto found = direct_entry_ids->find(target);
         if (found != direct_entry_ids->end() && found->second != 0u) {
@@ -1037,6 +1051,9 @@ struct GeneratedFunctionInput {
     // Return hints: for a `jr $ra`, the addresses it most likely returns to
     // in this unit, tested before the dispatcher (see generate_auto).
     const std::map<std::uint32_t, std::vector<std::uint32_t>> *return_hints{};
+    // --function-copies: the copies of functions in this unit, by entry, each
+    // with the blocks it is made of.
+    const std::map<std::uint32_t, std::set<std::uint32_t>> *function_copies{};
 };
 
 std::string emit_function_source(const GeneratedFunctionInput &function,
@@ -1159,12 +1176,20 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
              << "    }\n";
     }
 
-    for (const auto block_start : function.entry_labels) {
+    // The blocks of the unit, or (copy) of one function copy: its blocks are
+    // `labels`. A copy has no dispatcher: a jump to a block it lacks leaves
+    // through emit_target, a `jr` returns with ctx.pc set, and a call within
+    // the unit is a call, not a goto.
+    const auto emit_blocks = [&](const std::set<std::uint32_t> &labels, bool copy) {
+    for (const auto block_start : labels) {
         body << "L_" << psprecomp::hex32(block_start).substr(2) << ":\n";
         std::uint32_t pc = block_start;
         while (function.instructions.contains(pc)) {
             if (pc != block_start && function.entry_labels.contains(pc)) {
-                body << "    goto L_" << psprecomp::hex32(pc).substr(2) << ";\n";
+                if (copy)
+                    emit_target(body, pc, labels, "    ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
+                else
+                    body << "    goto L_" << psprecomp::hex32(pc).substr(2) << ";\n";
                 break;
             }
 
@@ -1190,16 +1215,16 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                     if (likely_branch) {
                         body << "    if (" << condition << ") {\n"
                              << emit_regular(slot, pc + 4u);
-                        emit_target(body, target, function.entry_labels, "        ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
+                        emit_target(body, target, labels, "        ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
                         body << "    }\n";
-                        emit_target(body, fallthrough, function.entry_labels, "    ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
+                        emit_target(body, fallthrough, labels, "    ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
                     } else {
                         body << "    { const bool branch_taken = " << condition << ";\n"
                              << emit_regular(slot, pc + 4u)
                              << "      if (branch_taken) {\n";
-                        emit_target(body, target, function.entry_labels, "          ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
+                        emit_target(body, target, labels, "          ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
                         body << "      }\n";
-                        emit_target(body, fallthrough, function.entry_labels, "      ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
+                        emit_target(body, fallthrough, labels, "      ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
                         body << "    }\n";
                     }
                 } else if (decoded.kind == psprecomp::OpcodeKind::J ||
@@ -1210,8 +1235,8 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                     }
                     body << emit_regular(slot, pc + 4u);
                     if (decoded.kind == psprecomp::OpcodeKind::J) {
-                        emit_target(body, target, function.entry_labels, "    ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
-                    } else if (function.entry_labels.contains(target) &&
+                        emit_target(body, target, labels, "    ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
+                    } else if (!copy && function.entry_labels.contains(target) &&
                                (function.import_stubs == nullptr || !function.import_stubs->contains(target))) {
                         // Fixed same-unit JAL: the destination is already a C++
                         // label. Going through ctx.pc + LOCAL_DISPATCH needlessly
@@ -1240,7 +1265,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                             ? (target - function.executable_base) / function.unit_span_bytes : 0u;
                         if (!direct_unit)
                             body << "    ctx.pc = " << psprecomp::hex32(target) << "u;\n";
-                        if (function.entry_labels.contains(return_pc)) {
+                        if (labels.contains(return_pc)) {
                             body << "    if (";
                             if (direct_unit)
                                 body << direct_unit_chain_expression(target_unit, target, function.direct_entry_ids);
@@ -1269,7 +1294,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                         // the kernel still leaves through the dispatcher.
                         const std::uint32_t return_pc = pc + 8u;
                         body << "    ctx.pc = jump_target;\n";
-                        if (function.entry_labels.contains(return_pc)) {
+                        if (labels.contains(return_pc)) {
                             body << "    if (rt.invoke_chained_call(ctx, &aot_shared) && ctx.pc == "
                                  << psprecomp::hex32(return_pc) << "u) goto L_"
                                  << psprecomp::hex32(return_pc).substr(2) << ";\n";
@@ -1281,6 +1306,11 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                         // Plain JR, including `jr $ra`.  A return that lands in
                         // this unit continues locally; otherwise the chained
                         // caller one frame up recognizes its return address.
+                        // A copy always leaves: its caller is one frame up.
+                        if (copy) {
+                            body << "    ctx.pc = jump_target;\n    return;\n";
+                            break;
+                        }
                         body << "    local_pc = jump_target;\n"
                              << "    if (++local_transfers < 2048u) {\n";
                         if (function.return_hints != nullptr) {
@@ -1316,13 +1346,30 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                 break;
             }
             if (function.entry_labels.contains(next)) {
-                body << "    goto L_" << psprecomp::hex32(next).substr(2) << ";\n";
+                if (copy)
+                    emit_target(body, next, labels, "    ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_indices);
+                else
+                    body << "    goto L_" << psprecomp::hex32(next).substr(2) << ";\n";
                 break;
             }
             pc = next;
         }
     }
+    };
+    emit_blocks(function.entry_labels, false);
     body << "}\n\n";
+    if (function.function_copies != nullptr) {
+        for (const auto &[entry, blocks] : *function.function_copies) {
+            body << "PSPRECOMP_ENTRY_CC void " << function_copy_cpp_name(entry)
+                 << "(CorpusRuntime &rt, AllegrexContext &ctx, std::uint16_t, AotFastView &aot_shared) {\n"
+                 << "    const AotFastView aot_mem = aot_shared;\n"
+                 << "    std::uint32_t jump_target = 0u;\n"
+                 << "    (void)jump_target;\n";
+            if (*blocks.begin() != entry) body << "    goto L_" << psprecomp::hex32(entry).substr(2) << ";\n";
+            emit_blocks(blocks, true);
+            body << "}\n\n";
+        }
+    }
     body << "void " << cpp_name << "(CorpusRuntime &rt, AllegrexContext &ctx) {\n"
          << "    auto aot_mem = rt.memory().aot_fast_view();\n"
          << "    " << cpp_name << "_entry(rt, ctx, 0u, aot_mem);\n}\n\n";
@@ -1651,7 +1698,8 @@ int generate_auto(const std::filesystem::path &elf_path,
                   bool chain_units = true,
                   const std::vector<psprecomp::ExecutableRange> &extra_code_ranges = {},
                   bool sparse_entries = false,
-                  bool return_hints = false) {
+                  bool return_hints = false,
+                  bool function_copies = false) {
     const auto started = std::chrono::steady_clock::now();
     // Progress goes to stderr and is flushed per line so `tail -f` on a log
     // shows how far a long generation has advanced.
@@ -1836,6 +1884,96 @@ int generate_auto(const std::filesystem::path &elf_path,
         for (const auto label : unit.entries) direct_entry_ids[label] = id++;
     }
 
+    // Function copies (--function-copies). A unit is one large C++ function:
+    // entering it saves and restores the registers it uses and goes through
+    // its dispatcher's table and indirect branch, on every guest call from
+    // another unit (most of a frame's calls in a game). A function called by
+    // a fixed `jal` from another unit also gets a function of its own made of
+    // the blocks it reaches, entered at its first instruction. Its blocks are
+    // found as emit_blocks walks them: through branches and jumps within the
+    // unit and past calls, not past a `jr`. Calls from another unit go to the
+    // copy; the unit keeps its own blocks for every other way in. A function
+    // with a linking branch (its `jr $ra` would have to return within the
+    // copy), or more than kMaximumCopyWords instructions, gets none.
+    // Nor does one that calls a function in its own unit or has a `jr`
+    // through another register: the unit runs those with a goto, a copy
+    // would leave or call through the runtime, and each such dispatch counts
+    // towards the kernel's starvation boundary (a thread switch), so the
+    // game would be scheduled differently. With these left out a run does
+    // exactly the dispatches it did without copies.
+    constexpr std::size_t kMaximumCopyWords = 256u;
+    std::set<std::uint32_t> copied_functions;
+    std::map<std::uint32_t, std::map<std::uint32_t, std::set<std::uint32_t>>> copies_by_bucket;
+    if (function_copies && chain_units && sparse_entries) {
+        const auto unit_of = [&](std::uint32_t pc) { return (pc - executable_base) / unit_span_bytes; };
+        std::map<std::uint32_t, const Unit *> unit_by_bucket;
+        for (const auto &unit : units) unit_by_bucket[unit.bucket] = &unit;
+        std::set<std::uint32_t> called;
+        for (const auto pc : emitted_pcs) {
+            const auto decoded = psprecomp::decode_allegrex(memory.load32(pc));
+            if (decoded.kind != psprecomp::OpcodeKind::Jal) continue;
+            const std::uint32_t target = ((pc + 4u) & 0xF0000000u) | (decoded.target << 2u);
+            if (unit_of(target) != unit_of(pc) && !import_stubs.contains(target)) called.insert(target);
+        }
+        for (const auto target : called) {
+            const auto found = unit_by_bucket.find(unit_of(target));
+            if (found == unit_by_bucket.end()) continue;
+            const Unit &unit = *found->second;
+            if (!unit.labels.contains(target) || !direct_entry_ids.contains(target)) continue;
+            std::set<std::uint32_t> blocks;
+            std::vector<std::uint32_t> pending{target};
+            std::size_t words = 0u;
+            bool accepted = true;
+            const auto reach = [&](std::uint32_t pc) {
+                if (unit.labels.contains(pc) && !import_stubs.contains(pc) && !blocks.contains(pc)) pending.push_back(pc);
+            };
+            while (accepted && !pending.empty()) {
+                const std::uint32_t start = pending.back();
+                pending.pop_back();
+                if (!blocks.insert(start).second) continue;
+                std::uint32_t pc = start;
+                while (unit.instructions.contains(pc)) {
+                    if (++words > kMaximumCopyWords) { accepted = false; break; }
+                    if (pc != start && unit.labels.contains(pc)) { reach(pc); break; }
+                    const auto decoded = psprecomp::decode_allegrex(memory.load32(pc));
+                    if (decoded.has_delay_slot()) {
+                        const auto slot = psprecomp::decode_allegrex(memory.load32(pc + 4u));
+                        if (slot.is_control_flow()) break;
+                        if (is_branch(decoded.kind)) {
+                            if (is_link_branch(decoded.kind)) { accepted = false; break; }
+                            reach(pc + 4u + static_cast<std::uint32_t>(static_cast<std::int32_t>(decoded.immediate) * 4));
+                            reach(pc + 8u);
+                        } else if (decoded.kind == psprecomp::OpcodeKind::J) {
+                            reach(((pc + 4u) & 0xF0000000u) | (decoded.target << 2u));
+                        } else if (decoded.kind == psprecomp::OpcodeKind::Jal) {
+                            const std::uint32_t callee = ((pc + 4u) & 0xF0000000u) | (decoded.target << 2u);
+                            if (unit_of(callee) == unit.bucket) { accepted = false; break; }
+                            reach(pc + 8u);
+                        } else if (decoded.kind == psprecomp::OpcodeKind::Jalr) {
+                            reach(pc + 8u);
+                        } else if (decoded.kind == psprecomp::OpcodeKind::Jr && decoded.rs != 31u) {
+                            accepted = false;
+                            break;
+                        }
+                        break;
+                    }
+                    if (decoded.kind == psprecomp::OpcodeKind::Syscall || decoded.kind == psprecomp::OpcodeKind::Vfpu ||
+                        decoded.kind == psprecomp::OpcodeKind::Unsupported)
+                        break;
+                    if (!unit.instructions.contains(pc + 4u)) break;
+                    if (unit.labels.contains(pc + 4u)) { reach(pc + 4u); break; }
+                    pc += 4u;
+                }
+            }
+            if (!accepted) continue;
+            copied_functions.insert(target);
+            copies_by_bucket[unit.bucket][target] = std::move(blocks);
+        }
+        g_function_copies = &copied_functions;
+        progress("function copies: " + std::to_string(copied_functions.size()) + " of " +
+                 std::to_string(called.size()) + " functions called from another unit");
+    }
+
     // External declarations let fixed cross-unit edges become native direct
     // calls. Under MSVC /GL + /LTCG the linker can optimize across these TUs
     // instead of forcing every known edge through a function-pointer branch.
@@ -1849,6 +1987,9 @@ int generate_auto(const std::filesystem::path &elf_path,
         units_header << "PSPRECOMP_ENTRY_CC void " << generated_unit_cpp_entry_name(unit.bucket)
                      << "(CorpusRuntime &, AllegrexContext &, std::uint16_t, AotFastView &);\n";
     }
+    for (const auto address : copied_functions)
+        units_header << "PSPRECOMP_ENTRY_CC void " << function_copy_cpp_name(address)
+                     << "(CorpusRuntime &, AllegrexContext &, std::uint16_t, AotFastView &);\n";
     units_header << "} // namespace psprecomp\n";
     (void)write_text_if_changed(units_header_path, units_header.str());
 
@@ -1876,6 +2017,7 @@ int generate_auto(const std::filesystem::path &elf_path,
             chain_units ? &unit_indices : nullptr,
             sparse_entries ? &unit.entries : nullptr,
             return_hints ? &return_hint_map : nullptr,
+            copies_by_bucket.contains(unit.bucket) ? &copies_by_bucket.at(unit.bucket) : nullptr,
         };
 
         progress("unit " + std::to_string(unit_number) + "/" + std::to_string(units.size()) + " " +
@@ -1995,6 +2137,7 @@ int main(int argc, char **argv) {
             std::vector<psprecomp::ExecutableRange> extra_code;
             bool sparse_entries = false;
             bool return_hints = false;
+            bool function_copies = false;
             for (int i = 4; i < argc; ++i) {
                 const std::string_view option(argv[i]);
                 // Dispatcher entries only where control can arrive from
@@ -2006,6 +2149,13 @@ int main(int argc, char **argv) {
                 // Returns test their same-unit callers before dispatching.
                 if (option == "--return-hints") {
                     return_hints = true;
+                    continue;
+                }
+                // Small functions called from other units also get a C++
+                // function of their own, entered without the unit's prologue
+                // and dispatcher (see generate_auto).
+                if (option == "--function-copies") {
+                    function_copies = true;
                     continue;
                 }
                 // A prefixed corpus (an overlay) gets its own symbol names and
@@ -2034,18 +2184,18 @@ int main(int argc, char **argv) {
                 : 0x4000u;
             if (positional.size() > 2u) {
                 std::cerr << "Usage: psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [unit_span_bytes]"
-                          << " [--prefix <symbol_prefix>] [--code START-END ...] [--sparse-entries] [--return-hints]\n";
+                          << " [--prefix <symbol_prefix>] [--code START-END ...] [--sparse-entries] [--return-hints] [--function-copies]\n";
                 return 2;
             }
             if (unit_span == 0u || (unit_span & 3u) != 0u) throw psprecomp::Error("unit_span_bytes must be non-zero and 4-byte aligned");
             return generate_auto(argv[1], argv[3], load_base, unit_span, g_symbol_prefix == "recomp", extra_code,
-                                 sparse_entries, return_hints);
+                                 sparse_entries, return_hints, function_copies);
         }
         if (argc == 4) return generate_manual(argv[1], argv[2], argv[3]);
         std::cerr << "Usage:\n"
                   << "  psp_recomp <ELF> <functions.csv> <generated_manifest.cpp>\n"
                   << "  psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [unit_span_bytes]"
-                  << " [--prefix <symbol_prefix>] [--code START-END ...] [--sparse-entries] [--return-hints]\n";
+                  << " [--prefix <symbol_prefix>] [--code START-END ...] [--sparse-entries] [--return-hints] [--function-copies]\n";
         return 2;
     } catch (const std::exception &e) {
         std::cerr << "psp_recomp error: " << e.what() << "\n";
