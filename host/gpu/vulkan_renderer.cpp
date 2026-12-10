@@ -1,3 +1,4 @@
+#include "../app_paths.hpp"
 #include "../profile.hpp"
 #include "../thread_name.hpp"
 #include "portablekit_build_label.hpp"
@@ -7284,17 +7285,16 @@ void VulkanRenderer::Impl::load_pipeline_cache() {
         return;
     }
     pipeline_cache_path = install::user_data_directory() / "pipeline_cache.bin";
-    std::vector<char> data;
-    {
-        std::ifstream in(pipeline_cache_path, std::ios::binary);
-        if (in) data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
     // The header names the device and driver the data is for; anything else
     // is dropped here rather than trusted to every driver to reject.
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical_device, &properties);
     const char *dropped = nullptr;
-    if (!data.empty()) {
-        VkPhysicalDeviceProperties properties{};
-        vkGetPhysicalDeviceProperties(physical_device, &properties);
+    const auto read_cache = [&](const std::filesystem::path &path) {
+        std::vector<char> data;
+        std::ifstream in(path, std::ios::binary);
+        if (in) data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (data.empty()) return data;
         std::uint32_t header[4]{};
         if (data.size() < 16u + VK_UUID_SIZE) {
             dropped = "too short";
@@ -7306,6 +7306,24 @@ void VulkanRenderer::Impl::load_pipeline_cache() {
                 dropped = "made by another device or driver";
         }
         if (dropped != nullptr) data.clear();
+        return data;
+    };
+    std::filesystem::path source = pipeline_cache_path;
+    std::vector<char> data = read_cache(source);
+    // None of this device's own yet: the one a release ships beside the
+    // executable, if it was made by the same GPU and driver (pipelines
+    // compiled while the game was played on one such device).
+    if (data.empty() && portablekit::env("NO_SHIPPED_PIPELINES") == nullptr) {
+        const std::filesystem::path bundled = portablekit::executable_directory() / "pipeline_cache.bin";
+        const char *own_dropped = dropped;
+        dropped = nullptr;
+        if (!portablekit::executable_directory().empty()) data = read_cache(bundled);
+        if (!data.empty()) {
+            source = bundled;
+            pipeline_cache_dirty = true;  // written to this device's own file
+        } else {
+            dropped = own_dropped;
+        }
     }
     VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     info.initialDataSize = data.size();
@@ -7322,7 +7340,7 @@ void VulkanRenderer::Impl::load_pipeline_cache() {
     }
     if (!data.empty())
         std::cout << "[render] pipeline cache: " << (data.size() + 1023u) / 1024u << " KiB from "
-                  << install::path_to_utf8(pipeline_cache_path) << "\n";
+                  << install::path_to_utf8(source) << "\n";
     else
         std::cout << "[render] pipeline cache: new" << (dropped != nullptr ? std::string(", the old one was ") + dropped : "")
                   << "\n";
@@ -7432,28 +7450,53 @@ void VulkanRenderer::Impl::save_pipeline_keys() {
 void VulkanRenderer::Impl::prewarm_pipelines() {
     if (pipeline_cache == VK_NULL_HANDLE || portablekit::env("NO_PIPELINE_PREWARM") != nullptr) return;
     pipeline_keys_path = pipeline_cache_path.parent_path() / "pipeline_keys.bin";
-    std::vector<std::uint32_t> data;
-    {
-        std::ifstream in(pipeline_keys_path, std::ios::binary);
-        if (!in) return;
+    // The keys of one list, or none if it is missing or of another version.
+    const auto read_keys = [](const std::filesystem::path &path) {
+        std::vector<PipelineKey> keys;
+        std::vector<std::uint32_t> data;
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return keys;
         in.seekg(0, std::ios::end);
         const std::streamoff size = in.tellg();
-        if (size < 16 || size % 4 != 0 || size > 16 + static_cast<std::streamoff>(kMaxPipelineKeys) * kPipelineKeyWords * 4) return;
+        if (size < 16 || size % 4 != 0 ||
+            size > 16 + static_cast<std::streamoff>(kMaxPipelineKeys) * kPipelineKeyWords * 4)
+            return keys;
         in.seekg(0);
         data.resize(static_cast<std::size_t>(size / 4));
         in.read(reinterpret_cast<char *>(data.data()), size);
-        if (!in) return;
+        if (!in || data[0] != kPipelineKeysMagic || data[1] != kPipelineKeysVersion || data[2] != kPipelineKeyWords ||
+            data.size() != 4u + static_cast<std::size_t>(data[3]) * kPipelineKeyWords)
+            return keys;
+        for (std::uint32_t i = 0; i < data[3]; ++i) {
+            std::array<std::uint32_t, kPipelineKeyWords> words{};
+            std::copy_n(data.begin() + 4 + static_cast<std::ptrdiff_t>(i) * kPipelineKeyWords, kPipelineKeyWords,
+                        words.begin());
+            keys.push_back(key_from(words));
+        }
+        return keys;
+    };
+    // This device's own list first, then the one a release ships beside the
+    // executable (pipelines seen while others played), so a first run finds
+    // what earlier players met without meeting it first.
+    std::vector<PipelineKey> keys = read_keys(pipeline_keys_path);
+    const std::size_t own = keys.size();
+    std::size_t shipped = 0u;
+    static const bool no_shipped = portablekit::env("NO_SHIPPED_PIPELINES") != nullptr;
+    if (!no_shipped) {
+        const std::filesystem::path bundled = portablekit::executable_directory() / "pipeline_keys.bin";
+        std::error_code ec;
+        if (!bundled.empty() && !std::filesystem::equivalent(bundled, pipeline_keys_path, ec)) {
+            std::set<PipelineKey> seen(keys.begin(), keys.end());
+            for (const PipelineKey &key : read_keys(bundled))
+                if (keys.size() < kMaxPipelineKeys && seen.insert(key).second) {
+                    keys.push_back(key);
+                    ++shipped;
+                }
+        }
     }
-    if (data[0] != kPipelineKeysMagic || data[1] != kPipelineKeysVersion || data[2] != kPipelineKeyWords ||
-        data.size() != 4u + static_cast<std::size_t>(data[3]) * kPipelineKeyWords)
-        return;
-    std::vector<PipelineKey> keys;
-    for (std::uint32_t i = 0; i < data[3]; ++i) {
-        std::array<std::uint32_t, kPipelineKeyWords> words{};
-        std::copy_n(data.begin() + 4 + static_cast<std::ptrdiff_t>(i) * kPipelineKeyWords, kPipelineKeyWords,
-                    words.begin());
-        keys.push_back(key_from(words));
-    }
+    if (keys.empty()) return;
+    std::cout << "[render] prewarming " << own << " pipelines of earlier runs and " << shipped
+              << " shipped with the game (" << portablekit::env_name("NO_SHIPPED_PIPELINES") << " leaves those out)\n";
     prewarm->thread = std::thread([this, keys = std::move(keys)] {
         const auto start = std::chrono::steady_clock::now();
         std::uint32_t made = 0u;
