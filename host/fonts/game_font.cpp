@@ -54,6 +54,9 @@ const char *const kFontCandidates[] = {
     "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+    // TrimUI handhelds (the Smart Pro): the firmware's system font,
+    // Alibaba PuHuiTi, with CJK; nothing under /usr/share/fonts there.
+    "/usr/trimui/res/regular.ttf",
     // Inside a Flatpak the host's fonts appear under /run/host/fonts.
     "/run/host/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/run/host/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
