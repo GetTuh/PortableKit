@@ -53,6 +53,20 @@ using CorpusFunction = void (*)(CorpusRuntime &, AllegrexContext &);
 #endif
 using CorpusEntryFunction = PSPRECOMP_ENTRY_CC void (*)(CorpusRuntime &, AllegrexContext &, std::uint16_t, AotFastView &);
 
+// Where a guest address is in the memory window. The window covers the
+// canonical addresses (the cache bits masked off), or with
+// PSPRECOMP_AOT_MIRRORED_WINDOW all 4 GiB of them, its 512 MiB mapped eight
+// times over the same memory, so the address is the offset as it stands: one
+// instruction less for every guest load and store.
+#if defined(PSPRECOMP_AOT_MIRRORED_WINDOW)
+#if !defined(PSPRECOMP_AOT_MEMORY_WINDOW)
+#error "PSPRECOMP_AOT_MIRRORED_WINDOW needs PSPRECOMP_AOT_MEMORY_WINDOW"
+#endif
+#define PSPRECOMP_WINDOW_OFFSET(address) static_cast<std::size_t>(address)
+#else
+#define PSPRECOMP_WINDOW_OFFSET(address) ((address) & 0x1FFFFFFFu)
+#endif
+
 // mul.s in generated code. The PSP gives the quiet NaN 0x7FC00000 for
 // infinity times zero. An AArch64 FMUL gives exactly that itself (an invalid
 // operation with no NaN operand returns the default NaN, 0x7FC00000), so
@@ -120,7 +134,7 @@ public:
 
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint8_t aot_load8(std::uint32_t address) const {
 #if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
-        return ram_data_[address & 0x1FFFFFFFu];
+        return ram_data_[PSPRECOMP_WINDOW_OFFSET(address)];
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit8_) return ram_data_[offset];
@@ -129,7 +143,7 @@ public:
     }
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint16_t aot_load16(std::uint32_t address) const {
 #if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
-        return read_le16(ram_data_ + (address & 0x1FFFFFFFu));
+        return read_le16(ram_data_ + PSPRECOMP_WINDOW_OFFSET(address));
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit16_) return read_le16(ram_data_ + offset);
@@ -138,7 +152,7 @@ public:
     }
     [[nodiscard]] PSPRECOMP_CORPUS_FORCEINLINE std::uint32_t aot_load32(std::uint32_t address) const {
 #if defined(PSPRECOMP_AOT_MEMORY_WINDOW)
-        return read_le32(ram_data_ + (address & 0x1FFFFFFFu));
+        return read_le32(ram_data_ + PSPRECOMP_WINDOW_OFFSET(address));
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
         if (offset <= ram_limit32_) return read_le32(ram_data_ + offset);
@@ -153,7 +167,7 @@ public:
             return;
         }
 #endif
-        ram_data_[address & 0x1FFFFFFFu] = value;
+        ram_data_[PSPRECOMP_WINDOW_OFFSET(address)] = value;
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
 #if defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
@@ -175,7 +189,7 @@ public:
             return;
         }
 #endif
-        write_le16(ram_data_ + (address & 0x1FFFFFFFu), value);
+        write_le16(ram_data_ + PSPRECOMP_WINDOW_OFFSET(address), value);
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
 #if defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)
@@ -197,7 +211,7 @@ public:
             return;
         }
 #endif
-        write_le32(ram_data_ + (address & 0x1FFFFFFFu), value);
+        write_le32(ram_data_ + PSPRECOMP_WINDOW_OFFSET(address), value);
 #else
         const std::uint32_t offset = ram_offset_of_fast(address);
 #if defined(PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH)

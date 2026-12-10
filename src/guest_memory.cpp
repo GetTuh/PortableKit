@@ -116,7 +116,15 @@ constexpr std::uint32_t kScratchpadSize = 16u * 1024u;
 namespace {
 // The window: every canonical address (cache bits masked), plus a guard so a
 // 4-byte access at its last byte faults instead of touching other memory.
-constexpr std::size_t kWindowBytes = 0x20000000u + 0x10000u;
+// Mirrored (PSPRECOMP_AOT_MIRRORED_WINDOW): every address, the 512 MiB of
+// canonical addresses eight times over, so no address needs its bits masked.
+constexpr std::size_t kSegmentBytes = 0x20000000u;
+#if defined(PSPRECOMP_AOT_MIRRORED_WINDOW)
+constexpr std::size_t kSegments = 8u;
+#else
+constexpr std::size_t kSegments = 1u;
+#endif
+constexpr std::size_t kWindowBytes = kSegmentBytes * kSegments + 0x10000u;
 constexpr std::size_t kEdramFileBytes = GuestMemory::kVramSize + kScratchpadSize;
 }  // namespace
 #endif
@@ -139,8 +147,23 @@ GuestMemory::GuestMemory(std::uint32_t size_bytes)
     void *window = mmap(nullptr, kWindowBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (window == MAP_FAILED) throw Error("cannot reserve the guest memory window");
     window_ = static_cast<std::uint8_t *>(window);
+#if defined(PSPRECOMP_AOT_MIRRORED_WINDOW)
+    // RAM is a shared file too, mapped once in each segment.
+    const int ram_file = static_cast<int>(syscall(SYS_memfd_create, "psp-ram", 1u /* MFD_CLOEXEC */));
+    bool ram_mapped = ram_file >= 0 && ftruncate(ram_file, static_cast<off_t>(size_bytes)) == 0;
+    for (std::size_t segment = 0; ram_mapped && segment < kSegments; ++segment)
+        ram_mapped = mmap(window_ + segment * kSegmentBytes + kPhysicalBase, size_bytes, PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_FIXED, ram_file, 0) != MAP_FAILED;
+    if (ram_file >= 0) close(ram_file);
+    if (!ram_mapped) {
+        munmap(window_, kWindowBytes);
+        window_ = nullptr;
+        throw Error("cannot map guest RAM into its window");
+    }
+#else
     if (mprotect(window_ + kPhysicalBase, size_bytes, PROT_READ | PROT_WRITE) != 0)
         throw Error("cannot map guest RAM into its window");
+#endif
     bytes_.borrow(window_ + kPhysicalBase, size_bytes);
     const int file = static_cast<int>(syscall(SYS_memfd_create, "psp-edram", 1u /* MFD_CLOEXEC */));
     if (file < 0 || ftruncate(file, static_cast<off_t>(kEdramFileBytes)) != 0) {
@@ -150,11 +173,14 @@ GuestMemory::GuestMemory(std::uint32_t size_bytes)
     bool mapped = true;
     void *view = mmap(nullptr, kEdramFileBytes, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
     mapped = view != MAP_FAILED;
-    for (std::uint32_t mirror = 0; mapped && mirror < kVramMirrorCount; ++mirror)
-        mapped = mmap(window_ + kVramPhysicalBase + mirror * kVramSize, kVramSize, PROT_READ | PROT_WRITE,
-                      MAP_SHARED | MAP_FIXED, file, 0) != MAP_FAILED;
-    mapped = mapped && mmap(window_ + kScratchpadBase, kScratchpadSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
-                            file, static_cast<off_t>(kVramSize)) != MAP_FAILED;
+    for (std::size_t segment = 0; mapped && segment < kSegments; ++segment) {
+        std::uint8_t *const base = window_ + segment * kSegmentBytes;
+        for (std::uint32_t mirror = 0; mapped && mirror < kVramMirrorCount; ++mirror)
+            mapped = mmap(base + kVramPhysicalBase + mirror * kVramSize, kVramSize, PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_FIXED, file, 0) != MAP_FAILED;
+        mapped = mapped && mmap(base + kScratchpadBase, kScratchpadSize, PROT_READ | PROT_WRITE,
+                                MAP_SHARED | MAP_FIXED, file, static_cast<off_t>(kVramSize)) != MAP_FAILED;
+    }
     close(file);
     if (!mapped) {
         if (view != MAP_FAILED) munmap(view, kEdramFileBytes);
