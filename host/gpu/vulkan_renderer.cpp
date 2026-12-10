@@ -1114,6 +1114,25 @@ struct VulkanRenderer::Impl {
     VkShaderModule level_vertex{};
     VkShaderModule level_fragment{};
     bool level_failed{};
+    // The drawn present (record_drawn_present()): the interface's render pass
+    // but cleared, a nearest sampler, and descriptor sets for the picture (one
+    // per command buffer, written as it is recorded) and the overlay.
+    VkRenderPass drawn_present_pass{};
+    VkSampler drawn_present_nearest{};
+    VkDescriptorPool drawn_present_pool{};
+    std::array<VkDescriptorSet, 4> drawn_present_sets{};
+    VkDescriptorSet drawn_present_overlay_set{};
+    bool drawn_present_failed{};
+    bool ensure_drawn_present();
+    void destroy_drawn_present();
+    void record_drawn_present(VkCommandBuffer commands, std::uint32_t image_index, VkImage target, VkImage source,
+                              VkImageView source_view, bool overlay, ImDrawData *ui);
+    // Where the game's picture goes in the window's image; true when bars are
+    // left beside it.
+    bool place_picture(VkOffset3D &low, VkOffset3D &high) const;
+    // The overlay's pixels uploaded into overlay_image, left in TRANSFER_DST;
+    // false when it does not fit the window. `rect`: where it goes.
+    bool upload_overlay(VkCommandBuffer commands, VkRect2D &rect);
     // Where the last game blit put the picture in its target.
     VkOffset3D picture_low{};
     VkOffset3D picture_high{};
@@ -3864,7 +3883,8 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
 
 bool VulkanRenderer::Impl::create_overlay(std::string &error) {
     if (!create_image(perf::kOverlayWidth, perf::kOverlayHeight, VK_FORMAT_R8G8B8A8_UNORM,
-                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, overlay_image, overlay_memory,
+                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                      overlay_image, overlay_memory,
                       overlay_view, VK_IMAGE_ASPECT_COLOR_BIT, error))
         return false;
     overlay_pixels.assign(static_cast<std::size_t>(perf::kOverlayWidth) * perf::kOverlayHeight, 0u);
@@ -3894,12 +3914,15 @@ bool VulkanRenderer::Impl::create_overlay(std::string &error) {
 // in TRANSFER_DST layout with the game frame already blitted into it. The
 // staging buffer is free to rewrite: the frame fence has been waited on before
 // any recording of this frame started.
-void VulkanRenderer::Impl::record_overlay(VkCommandBuffer commands, VkImage destination) {
+bool VulkanRenderer::Impl::upload_overlay(VkCommandBuffer commands, VkRect2D &rect) {
     const std::uint32_t scale = perf::overlay_scale(content_rect.extent.height);
     const std::uint32_t inset = 4u * scale;
     const std::uint32_t width = perf::kOverlayWidth * scale;
     const std::uint32_t height = perf::kOverlayHeight * scale;
-    if (inset + width > content_rect.extent.width || inset + height > content_rect.extent.height) return;
+    if (inset + width > content_rect.extent.width || inset + height > content_rect.extent.height) return false;
+    rect = {{content_rect.offset.x + static_cast<std::int32_t>(inset),
+             content_rect.offset.y + static_cast<std::int32_t>(inset)},
+            {width, height}};
 
     perf::draw_overlay(overlay_pixels.data());
     // Free to rewrite: this command buffer's previous use has finished.
@@ -3911,6 +3934,12 @@ void VulkanRenderer::Impl::record_overlay(VkCommandBuffer commands, VkImage dest
     copy.imageExtent = {perf::kOverlayWidth, perf::kOverlayHeight, 1u};
     vkCmdCopyBufferToImage(commands, staging.buffer, overlay_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u,
                            &copy);
+    return true;
+}
+
+void VulkanRenderer::Impl::record_overlay(VkCommandBuffer commands, VkImage destination) {
+    VkRect2D rect{};
+    if (!upload_overlay(commands, rect)) return;
     transition(commands, overlay_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     // The game frame was blitted into the same image just before; order the
@@ -3922,10 +3951,9 @@ void VulkanRenderer::Impl::record_overlay(VkCommandBuffer commands, VkImage dest
     blit.srcOffsets[1] = {static_cast<std::int32_t>(perf::kOverlayWidth),
                           static_cast<std::int32_t>(perf::kOverlayHeight), 1};
     blit.dstSubresource = blit.srcSubresource;
-    const std::int32_t left = content_rect.offset.x + static_cast<std::int32_t>(inset);
-    const std::int32_t top = content_rect.offset.y + static_cast<std::int32_t>(inset);
-    blit.dstOffsets[0] = {left, top, 0};
-    blit.dstOffsets[1] = {left + static_cast<std::int32_t>(width), top + static_cast<std::int32_t>(height), 1};
+    blit.dstOffsets[0] = {rect.offset.x, rect.offset.y, 0};
+    blit.dstOffsets[1] = {rect.offset.x + static_cast<std::int32_t>(rect.extent.width),
+                          rect.offset.y + static_cast<std::int32_t>(rect.extent.height), 1};
     vkCmdBlitImage(commands, overlay_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit, VK_FILTER_NEAREST);
 }
@@ -4830,6 +4858,179 @@ void VulkanRenderer::Impl::record_level(VkCommandBuffer commands, std::uint32_t 
     vkCmdEndRenderPass(commands);
 }
 
+// The drawn present's own objects, made the first time it is used. A failure
+// is logged once and leaves the blit's path in use.
+bool VulkanRenderer::Impl::ensure_drawn_present() {
+    if (drawn_present_pass != VK_NULL_HANDLE) return true;
+    if (drawn_present_failed || ui_render_pass == VK_NULL_HANDLE) return false;
+    std::string error;
+    const auto made = [&] {
+        if (!create_level_pipeline(error)) return false;
+        // The interface's render pass, cleared instead of loaded: compatible
+        // with its pipelines (ImGui's, opaque_fill's) and its framebuffers.
+        VkAttachmentDescription attachment{};
+        attachment.format = swapchain_format;
+        attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+        attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachment.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference reference{0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1u;
+        subpass.pColorAttachments = &reference;
+        VkRenderPassCreateInfo pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        pass_info.attachmentCount = 1u;
+        pass_info.pAttachments = &attachment;
+        pass_info.subpassCount = 1u;
+        pass_info.pSubpasses = &subpass;
+        if (!check(vkCreateRenderPass(device, &pass_info, nullptr, &drawn_present_pass), "vkCreateRenderPass", error))
+            return false;
+        VkSamplerCreateInfo sampler_info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sampler_info.magFilter = VK_FILTER_NEAREST;
+        sampler_info.minFilter = VK_FILTER_NEAREST;
+        sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (!check(vkCreateSampler(device, &sampler_info, nullptr, &drawn_present_nearest), "vkCreateSampler", error))
+            return false;
+        const auto set_count = static_cast<std::uint32_t>(drawn_present_sets.size() + 1u);
+        VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, set_count};
+        VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool_info.maxSets = set_count;
+        pool_info.poolSizeCount = 1u;
+        pool_info.pPoolSizes = &pool_size;
+        if (!check(vkCreateDescriptorPool(device, &pool_info, nullptr, &drawn_present_pool), "vkCreateDescriptorPool",
+                   error))
+            return false;
+        std::array<VkDescriptorSetLayout, 5> layouts{};
+        layouts.fill(level_set_layout);
+        std::array<VkDescriptorSet, 5> sets{};
+        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        allocate.descriptorPool = drawn_present_pool;
+        allocate.descriptorSetCount = set_count;
+        allocate.pSetLayouts = layouts.data();
+        if (!check(vkAllocateDescriptorSets(device, &allocate, sets.data()), "vkAllocateDescriptorSets", error))
+            return false;
+        std::copy_n(sets.begin(), drawn_present_sets.size(), drawn_present_sets.begin());
+        drawn_present_overlay_set = sets.back();
+        VkDescriptorImageInfo image_info{drawn_present_nearest, overlay_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = drawn_present_overlay_set;
+        write.dstBinding = 0u;
+        write.descriptorCount = 1u;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &image_info;
+        vkUpdateDescriptorSets(device, 1u, &write, 0u, nullptr);
+        return true;
+    };
+    if (made()) return true;
+    std::cout << "[render] the picture is copied to the window: " << error << std::endl;
+    destroy_drawn_present();
+    drawn_present_failed = true;
+    return false;
+}
+
+void VulkanRenderer::Impl::destroy_drawn_present() {
+    if (drawn_present_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, drawn_present_pool, nullptr);
+    if (drawn_present_nearest != VK_NULL_HANDLE) vkDestroySampler(device, drawn_present_nearest, nullptr);
+    if (drawn_present_pass != VK_NULL_HANDLE) vkDestroyRenderPass(device, drawn_present_pass, nullptr);
+    drawn_present_pool = VK_NULL_HANDLE;
+    drawn_present_nearest = VK_NULL_HANDLE;
+    drawn_present_pass = VK_NULL_HANDLE;
+    drawn_present_sets = {};
+    drawn_present_overlay_set = VK_NULL_HANDLE;
+}
+
+// The window's picture in one render pass: cleared to black, the game frame
+// drawn through a sampler where the blit would put it (the level horizon's
+// pipeline, not turned), the overlay, opaque_fill's alpha and the interface.
+// The blit's path cleared the whole image, blitted into it, then loaded and
+// stored it again for opaque_fill and the interface, with six barriers; on
+// a tiler with a shared memory bus (PowerVR GE8300) the passes over a 1280x720
+// image and the barriers were a real part of the frame. <prefix>_BLIT_PRESENT
+// copies with blits, as before. Leaves `target` as a colour attachment and
+// `source` in SHADER_READ_ONLY.
+void VulkanRenderer::Impl::record_drawn_present(VkCommandBuffer commands, std::uint32_t image_index, VkImage target,
+                                                VkImage source, VkImageView source_view, bool overlay,
+                                                ImDrawData *ui) {
+    VkRect2D overlay_rect{};
+    if (overlay) {
+        const perf::Clock::time_point overlay_start = perf::Clock::now();
+        overlay = upload_overlay(commands, overlay_rect);
+        perf::add_overlay_time(perf::Clock::now() - overlay_start);
+    }
+    std::vector<Transition> before{
+        {target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {source, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    if (overlay)
+        before.push_back({overlay_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+    transition_many(commands, before);
+
+    // Free to rewrite: this command buffer's previous use has finished.
+    const VkDescriptorSet picture_set = drawn_present_sets[command_index(commands)];
+    VkDescriptorImageInfo image_info{sharp_screen ? drawn_present_nearest : level_sampler, source_view,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = picture_set;
+    write.dstBinding = 0u;
+    write.descriptorCount = 1u;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &image_info;
+    vkUpdateDescriptorSets(device, 1u, &write, 0u, nullptr);
+
+    const VkClearValue black{{{0.0f, 0.0f, 0.0f, 1.0f}}};
+    VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    pass.renderPass = drawn_present_pass;
+    pass.framebuffer = ui_framebuffers[image_index];
+    pass.renderArea = {{0, 0}, swapchain_extent};
+    pass.clearValueCount = 1u;
+    pass.pClearValues = &black;
+    vkCmdBeginRenderPass(commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
+    perf::count_render_pass();
+
+    // A rectangle of the window showing all of an image, unturned.
+    const auto draw_image = [&](VkDescriptorSet set, VkOffset2D at, VkExtent2D size) {
+        const VkViewport viewport{static_cast<float>(at.x), static_cast<float>(at.y), static_cast<float>(size.width),
+                                  static_cast<float>(size.height), 0.0f, 1.0f};
+        const VkRect2D scissor{at, size};
+        const float push[8] = {0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f};
+        vkCmdSetViewport(commands, 0u, 1u, &viewport);
+        vkCmdSetScissor(commands, 0u, 1u, &scissor);
+        vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, level_layout, 0u, 1u, &set, 0u, nullptr);
+        vkCmdPushConstants(commands, level_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(push), push);
+        vkCmdDraw(commands, 3u, 1u, 0u, 0u);
+    };
+    VkOffset3D low{};
+    VkOffset3D high{};
+    place_picture(low, high);
+    picture_low = low;
+    picture_high = high;
+    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, level_pipeline);
+    draw_image(picture_set, {low.x, low.y},
+               {static_cast<std::uint32_t>(std::max(high.x - low.x, 1)),
+                static_cast<std::uint32_t>(std::max(high.y - low.y, 1))});
+    perf::count_target_copy();
+    if (overlay) draw_image(drawn_present_overlay_set, overlay_rect.offset, overlay_rect.extent);
+    if (opaque_fill && create_opaque_pipeline()) {
+        const VkViewport viewport{0.0f, 0.0f, static_cast<float>(swapchain_extent.width),
+                                  static_cast<float>(swapchain_extent.height), 0.0f, 1.0f};
+        const VkRect2D scissor{{0, 0}, swapchain_extent};
+        vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, opaque_pipeline);
+        vkCmdSetViewport(commands, 0u, 1u, &viewport);
+        vkCmdSetScissor(commands, 0u, 1u, &scissor);
+        vkCmdDraw(commands, 3u, 1u, 0u, 0u);
+    }
+    if (ui != nullptr) {
+        drain_submits();  // it may upload its textures through the queue
+        ImGui_ImplVulkan_RenderDrawData(ui, commands);
+    }
+    vkCmdEndRenderPass(commands);
+}
+
 bool VulkanRenderer::Impl::create_ui_framebuffers(std::string &error) {
     std::vector<VkImageView> views = swapchain_views;
 #if defined(__ANDROID__)
@@ -4857,13 +5058,13 @@ bool VulkanRenderer::Impl::create_ui_framebuffers(std::string &error) {
 // Scales the game frame onto the swapchain image, which is in TRANSFER_DST
 // layout: stretched over the whole window, or at the PSP's aspect ratio with
 // black bars. Fill's target already has the window's shape.
-void VulkanRenderer::Impl::record_game_blit(VkCommandBuffer commands, VkImage source, VkImage destination) {
+bool VulkanRenderer::Impl::place_picture(VkOffset3D &low, VkOffset3D &high) const {
     const auto width = static_cast<std::int32_t>(content_rect.extent.width);
     const auto height = static_cast<std::int32_t>(content_rect.extent.height);
     const std::int32_t x0 = content_rect.offset.x;
     const std::int32_t y0 = content_rect.offset.y;
-    VkOffset3D low{x0, y0, 0};
-    VkOffset3D high{x0 + width, y0 + height, 1};
+    low = {x0, y0, 0};
+    high = {x0 + width, y0 + height, 1};
     const bool partial = width < static_cast<std::int32_t>(swapchain_extent.width) ||
                          height < static_cast<std::int32_t>(swapchain_extent.height);
     if (aspect == settings::Aspect::Original || partial) {
@@ -4877,14 +5078,20 @@ void VulkanRenderer::Impl::record_game_blit(VkCommandBuffer commands, VkImage so
         }
         low = {x0 + (width - shown_width) / 2, y0 + (height - shown_height) / 2, 0};
         high = {low.x + shown_width, low.y + shown_height, 1};
-        if (partial || shown_width < width || shown_height < height) {
-            const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
-            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-            vkCmdClearColorImage(commands, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1u, &range);
-            // Order the clear before the blit into the same image.
-            transition(commands, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        }
+        return partial || shown_width < width || shown_height < height;
+    }
+    return false;
+}
+
+void VulkanRenderer::Impl::record_game_blit(VkCommandBuffer commands, VkImage source, VkImage destination) {
+    VkOffset3D low{};
+    VkOffset3D high{};
+    if (place_picture(low, high)) {
+        const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        vkCmdClearColorImage(commands, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1u, &range);
+        // Order the clear before the blit into the same image.
+        transition(commands, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
     picture_low = low;
     picture_high = high;
@@ -4975,63 +5182,83 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
 #if defined(__ANDROID__)
         if (prerotated() && image_index < upright_images.size()) target = upright_images[image_index].image;
 #endif
-        transition(commands, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        if (source != VK_NULL_HANDLE) {
-            transition(commands, source, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            VkImage picture = source;
-            if (antialiasing == settings::Antialiasing::Fxaa && ensure_fxaa_images())
-                picture = record_fxaa(commands, source);
-            // Angle + level horizon turns the picture; everything drawn after
-            // it (the overlay, the interface) stays upright.
-            const float level = input::motion::level_degrees();
-            if (std::fabs(level) > 0.01f && ensure_level_images() && image_index < level_images.size()) {
-                transition(commands, level_images[image_index].image, VK_IMAGE_LAYOUT_UNDEFINED,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                record_game_blit(commands, picture, level_images[image_index].image);
-                record_level(commands, image_index, level);
-            } else {
-                record_game_blit(commands, picture, target);
-            }
-            transition(commands, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        } else {
-            // Behind the setup screens: the dark brown of the project's logo.
-            const VkClearColorValue background{{0.075f, 0.055f, 0.045f, 1.0f}};
-            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-            vkCmdClearColorImage(commands, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &background, 1u,
-                                 &range);
-        }
-        if (game_frame && overlay_visible) {
-            const perf::Clock::time_point overlay_start = perf::Clock::now();
-            record_overlay(commands, target);
-            perf::add_overlay_time(perf::Clock::now() - overlay_start);
+        // The game frame drawn into the window's image in the interface's
+        // render pass, when nothing needs the blit's path (record_drawn_present()).
+        static const bool blit_present = portablekit::env("BLIT_PRESENT") != nullptr;
+        VkImageView source_view = VK_NULL_HANDLE;
+        if (!blit_present && source != VK_NULL_HANDLE && antialiasing != settings::Antialiasing::Fxaa && std::fabs(input::motion::level_degrees()) <= 0.01f &&
+            image_index < ui_framebuffers.size()
+#if defined(__ANDROID__)
+            && !prerotated()
+#endif
+        ) {
+            for (const auto &[address, shown] : targets)
+                if (shown.color == source) source_view = shown.color_view;
         }
         VkImageLayout layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        const bool opaque = opaque_fill && source != VK_NULL_HANDLE && create_opaque_pipeline();
-        if ((draw_ui || opaque) && image_index < ui_framebuffers.size()) {
-            transition(commands, target, layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        const bool drawn = source_view != VK_NULL_HANDLE && ensure_drawn_present();
+        if (drawn) {
+            record_drawn_present(commands, image_index, target, source, source_view, game_frame && overlay_visible,
+                                 draw_ui ? ui : nullptr);
             layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-            pass.renderPass = ui_render_pass;
-            pass.framebuffer = ui_framebuffers[image_index];
-            pass.renderArea = {{0, 0}, swapchain_extent};
-            vkCmdBeginRenderPass(commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
-            perf::count_render_pass();
-            if (opaque) {
-                const VkViewport viewport{0.0f, 0.0f, static_cast<float>(swapchain_extent.width),
-                                          static_cast<float>(swapchain_extent.height), 0.0f, 1.0f};
-                const VkRect2D scissor{{0, 0}, swapchain_extent};
-                vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, opaque_pipeline);
-                vkCmdSetViewport(commands, 0u, 1u, &viewport);
-                vkCmdSetScissor(commands, 0u, 1u, &scissor);
-                vkCmdDraw(commands, 3u, 1u, 0u, 0u);
+        } else {
+            transition(commands, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            if (source != VK_NULL_HANDLE) {
+                transition(commands, source, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                VkImage picture = source;
+                if (antialiasing == settings::Antialiasing::Fxaa && ensure_fxaa_images())
+                    picture = record_fxaa(commands, source);
+                // Angle + level horizon turns the picture; everything drawn after
+                // it (the overlay, the interface) stays upright.
+                const float level = input::motion::level_degrees();
+                if (std::fabs(level) > 0.01f && ensure_level_images() && image_index < level_images.size()) {
+                    transition(commands, level_images[image_index].image, VK_IMAGE_LAYOUT_UNDEFINED,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    record_game_blit(commands, picture, level_images[image_index].image);
+                    record_level(commands, image_index, level);
+                } else {
+                    record_game_blit(commands, picture, target);
+                }
+                transition(commands, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            } else {
+                // Behind the setup screens: the dark brown of the project's logo.
+                const VkClearColorValue background{{0.075f, 0.055f, 0.045f, 1.0f}};
+                const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                vkCmdClearColorImage(commands, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &background, 1u,
+                                     &range);
             }
-            if (draw_ui) {
-                drain_submits();  // it may upload its textures through the queue
-                ImGui_ImplVulkan_RenderDrawData(ui, commands);
+            if (game_frame && overlay_visible) {
+                const perf::Clock::time_point overlay_start = perf::Clock::now();
+                record_overlay(commands, target);
+                perf::add_overlay_time(perf::Clock::now() - overlay_start);
             }
-            vkCmdEndRenderPass(commands);
+            const bool opaque = opaque_fill && source != VK_NULL_HANDLE && create_opaque_pipeline();
+            if ((draw_ui || opaque) && image_index < ui_framebuffers.size()) {
+                transition(commands, target, layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                pass.renderPass = ui_render_pass;
+                pass.framebuffer = ui_framebuffers[image_index];
+                pass.renderArea = {{0, 0}, swapchain_extent};
+                vkCmdBeginRenderPass(commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
+                perf::count_render_pass();
+                if (opaque) {
+                    const VkViewport viewport{0.0f, 0.0f, static_cast<float>(swapchain_extent.width),
+                                              static_cast<float>(swapchain_extent.height), 0.0f, 1.0f};
+                    const VkRect2D scissor{{0, 0}, swapchain_extent};
+                    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, opaque_pipeline);
+                    vkCmdSetViewport(commands, 0u, 1u, &viewport);
+                    vkCmdSetScissor(commands, 0u, 1u, &scissor);
+                    vkCmdDraw(commands, 3u, 1u, 0u, 0u);
+                }
+                if (draw_ui) {
+                    drain_submits();  // it may upload its textures through the queue
+                    ImGui_ImplVulkan_RenderDrawData(ui, commands);
+                }
+                vkCmdEndRenderPass(commands);
+            }
         }
         if (!capture_path.empty() && (swapchain_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u) {
             const VkDeviceSize bytes = static_cast<VkDeviceSize>(swapchain_extent.width) * swapchain_extent.height * 4u;
@@ -5058,6 +5285,12 @@ void VulkanRenderer::Impl::submit_and_present(VkCommandBuffer commands, VkFence 
                 capture = true;
             }
         }
+        if (drawn) {
+            // The game frame's target goes back to being drawn into.
+            transition_many(commands, {{target, layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR},
+                                       {source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}});
+        } else
 #if defined(__ANDROID__)
         if (prerotated() && image_index < upright_images.size()) record_rotation(commands, image_index, layout);
         else
@@ -10860,6 +11093,7 @@ void VulkanRenderer::shutdown() {
     if (impl.ui_ready && ImGui::GetCurrentContext() != nullptr) ImGui_ImplVulkan_Shutdown();
     impl.ui_ready = false;
     impl.destroy_swapchain_views();
+    impl.destroy_drawn_present();
     impl.destroy_level_pipeline();
     impl.destroy_opaque_pipeline();
     impl.destroy_fxaa_pipeline();
